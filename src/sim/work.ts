@@ -1,0 +1,907 @@
+/**
+ * 作業（入荷検品・棚入れ・ピッキング梱包・棚卸・ラベル貼り）の割り当てと実行。
+ * 作業は「手順（歩く・探す・取る・梱包する…）」の列に分け、手順が終わるたびに出来事（step）で次へ進む。
+ * 物の数の増減は手順が終わった瞬間にだけ起きる（docs/03 §6）。
+ */
+import { config } from './config'
+import { dayIndex, nextBusinessDay, secOfDay } from './calendar'
+import { record } from './billing'
+import { changeSatisfaction } from './customers'
+import { post } from './ledger'
+import { card, notify, once } from './notify'
+import { schedule } from './queue'
+import * as rng from './rng'
+import type { GameState, Order, Slot, StageLot, Step, Task, Vec2, Worker } from './types'
+import { MAIN_AISLE_Z, route, skuCountInWarehouse, slotList, stagingCell, walkSeconds } from './warehouse'
+import { afterTask, clockOut } from './staff'
+import { finishStocktake } from './stocktake'
+import { addEffect, cycleCountRack, has, masterSeconds, onMasterDone, scanOn, W } from './wms'
+import { b2bPaperSec, checkShippedExpiry, inspectReturn, maybeReturn, mergeExp, returnInspectSec, shippable, takeExp } from './part2'
+import { amrAvailable, amrWrongShelf, relocate } from './ai'
+
+const O = config.operations
+
+export type Mode = 'analog' | 'labels' | 'wms'
+
+/** 探し方：端末が棚まで案内（wms）／棚番号で分かる（labels：ラベルか、WMS の紙のリスト）／探す（analog） */
+export function modeOf(s: GameState, w: Worker): Mode {
+  if (s.company.wms === 'active' && w.scanner) return 'wms'
+  if (s.company.labelsDone || s.company.wms === 'active') return 'labels'
+  return 'analog'
+}
+
+/** WMS がなかったら：ラベルがあれば棚番号、なければ探す（効果の比べる相手） */
+function baseMode(s: GameState): Mode {
+  return s.company.labelsDone ? 'labels' : 'analog'
+}
+
+export function searchSeconds(s: GameState, m: Mode): number {
+  if (m === 'wms') return O.search.wms
+  if (m === 'labels') return O.search.labels
+  return Math.round(O.search.base + Math.min(O.search.max, skuCountInWarehouse(s) * O.search.perSku))
+}
+
+function dur(w: Worker, sec: number): number {
+  return Math.max(1, Math.round(sec / w.skill))
+}
+
+// ───────────── 割り当て ─────────────
+
+export function dispatchWork(s: GameState): void {
+  if (s.phase !== 'running') return
+  let orders: Order[] | null = null
+  for (const w of s.staff) {
+    if (w.state !== 'idle') continue
+    // 待っている注文の一覧は 1 回だけ作る（人ごとに全部の注文をなめない）
+    orders ??= waitingOrders(s)
+    const job = findJob(s, w, orders.filter((o) => o.status === 'waiting'))
+    if (job) startTask(s, w, job)
+  }
+}
+
+/** 今ある仕事（誰かが手をつけられるもの）があるか */
+export function hasWork(s: GameState): boolean {
+  const today = dayIndex(s.time)
+  if (s.staging.some((l) => l.state === 'unchecked' || l.state === 'checked')) return true
+  if (s.tasks.some((t) => t.status === 'open' && t.type !== 'cycle' && t.type !== 'relocate')) return true
+  return s.orders.some((o) => o.status === 'waiting' && o.dueDay <= nextBusinessDay(today + 1))
+}
+
+function freeTable(s: GameState) {
+  return s.tables.find((t) => t.busyBy === null)
+}
+
+function ensureBoxes(s: GameState, need: number): boolean {
+  if (s.company.boxes >= need) return true
+  if (s.settings.autoReorderBoxes) {
+    buyBoxes(s, 1)
+    return s.company.boxes >= need
+  }
+  if (once(s, 'noBoxes', dayIndex(s.time))) notify(s, '梱包資材（段ボール）がありません。建設・設備から買ってください', 'bad')
+  return false
+}
+
+export function buyBoxes(s: GameState, packs: number): void {
+  const b = config.equipment.boxes
+  post(s, `梱包資材 ${b.qty * packs}箱を購入`, [['expSupplies', b.price * packs, 0], ['cash', 0, b.price * packs]], { tag: '梱包資材の購入' })
+  s.company.boxes += b.qty * packs
+}
+
+function waitingOrders(s: GameState): Order[] {
+  return s.orders
+    .filter((o) => o.status === 'waiting')
+    .sort((a, b) => a.dueDay - b.dueDay || a.receivedT - b.receivedT)
+}
+
+function findJob(s: GameState, w: Worker, orders: Order[]): Task | null {
+  const today = dayIndex(s.time)
+  const beforePickup = secOfDay(s.time) < O.pickup
+  const urgent = orders.filter((o) => o.dueDay <= today && beforePickup)
+
+  // 1. 今日の集荷に乗せる注文
+  if (urgent.length > 0) {
+    const t = pickpackTask(s, w, urgent, orders)
+    if (t) return t
+  }
+  // 2. 指示された優先の作業（WMS 導入時の棚卸など）
+  const pri = s.tasks.find((t) => t.status === 'open' && t.priority <= 1)
+  if (pri) return pri
+  // 3. 入荷検品
+  const unchecked = s.staging.find((l) => l.state === 'unchecked')
+  if (unchecked) return { id: `t${s.idSeq++}`, type: 'inspect', status: 'open', assignee: null, createdT: s.time, lotId: unchecked.id, priority: 3 }
+  // 4. 棚入れ
+  for (const lot of s.staging.filter((l) => l.state === 'checked')) {
+    if (canPutaway(s, lot, w))
+      return { id: `t${s.idSeq++}`, type: 'putaway', status: 'open', assignee: null, createdT: s.time, lotId: lot.id, priority: 4 }
+    if (once(s, 'full', today)) {
+      notify(s, '保管ラックがいっぱいで棚入れできません。ラックを増やしてください', 'bad')
+      card(s, 'capacity')
+    }
+  }
+  // 5. 明日以降の注文
+  if (orders.length > 0) {
+    const t = pickpackTask(s, w, orders, orders)
+    if (t) return t
+  }
+  // 6. 棚卸・ラベル貼り（循環棚卸・AI の配置替えは、定時の中で手が空いた時だけ）
+  const late = secOfDay(s.time) >= config.staff.shift.end
+  return s.tasks.filter((t) => t.status === 'open' && !(late && (t.type === 'cycle' || t.type === 'relocate'))).sort((a, b) => a.priority - b.priority)[0] ?? null
+}
+
+function pickpackTask(s: GameState, _w: Worker, first: Order[], all: Order[]): Task | null {
+  if (s.tables.length === 0) return null
+  // 梱包台の数より多くの人がピッキングしても、待つだけで意味がない（台数 ＋ 1 人まで）
+  const picking = s.tasks.filter((t) => t.type === 'pickpack' && t.status === 'active').length
+  if (picking >= s.tables.length + 1) return null
+  const batch = has(s, 'pickRoute') ? O.batchPickWms : 1
+  const chosen: Order[] = []
+  for (const o of [...first, ...all]) {
+    if (chosen.length >= batch) break
+    if (!chosen.includes(o)) chosen.push(o)
+  }
+  if (!ensureBoxes(s, chosen.length)) return null
+  return { id: `t${s.idSeq++}`, type: 'pickpack', status: 'open', assignee: null, createdT: s.time, orderIds: chosen.map((o) => o.id), priority: 2 }
+}
+
+// ───────────── 作業の開始 ─────────────
+
+function startTask(s: GameState, w: Worker, task: Task): void {
+  // ハンディ端末：WMS 稼働中は、空いている端末があれば持っていく
+  const scannersInUse = s.staff.filter((x) => x.scanner && x.state === 'busy').length
+  w.scanner = s.company.wms === 'active' && scannersInUse < s.company.handhelds
+  const steps = buildSteps(s, w, task)
+  if (!steps) return
+  task.status = 'active'
+  task.assignee = w.id
+  if (!s.tasks.includes(task)) s.tasks.push(task)
+  w.taskId = task.id
+  w.state = 'busy'
+  runSteps(s, w, steps)
+}
+
+/** 手順を始める（作業以外の「帰る」「昼休み」でも使う） */
+export function runSteps(s: GameState, w: Worker, steps: Step[]): void {
+  w.steps = steps
+  w.stepIndex = -1
+  nextStep(s, w)
+}
+
+function nextStep(s: GameState, w: Worker): void {
+  w.stepIndex++
+  if (w.stepIndex >= w.steps.length) {
+    finishSteps(s, w)
+    return
+  }
+  const st = w.steps[w.stepIndex]
+  w.doing = st.label
+  if (st.kind === 'walk' && st.path) {
+    w.move = { path: st.path, t0: s.time, t1: s.time + st.dur }
+  } else {
+    w.move = null
+  }
+  w.stepEndT = s.time + st.dur
+  schedule(s, w.stepEndT, 'step', { w: w.id, i: w.stepIndex, task: w.taskId ?? '' })
+}
+
+export function onStep(s: GameState, data: Record<string, number | string>): void {
+  const w = s.staff.find((x) => x.id === data.w)
+  if (!w || w.stepIndex !== data.i || (w.taskId ?? '') !== data.task) return
+  const st = w.steps[w.stepIndex]
+  if (st.kind === 'walk' && st.path) {
+    w.pos = { ...st.path[st.path.length - 1] }
+    w.move = null
+  }
+  addWorkSec(s, st)
+  applyEffect(s, w, st)
+  nextStep(s, w)
+}
+
+function addWorkSec(s: GameState, st: Step): void {
+  const k = s.kpi.workSec
+  switch (st.kind) {
+    case 'walk': k.walk += st.dur; break
+    case 'search': k.search += st.dur; break
+    case 'pick': k.pick += st.dur; break
+    case 'pack': k.pack += st.dur; break
+    case 'inspect': k.inspect += st.dur; break
+    case 'take': case 'put': k.putaway += st.dur; break
+    case 'wait': break
+    default: k.other += st.dur
+  }
+}
+
+function finishSteps(s: GameState, w: Worker): void {
+  const task = s.tasks.find((t) => t.id === w.taskId)
+  if (task) {
+    s.tasks = s.tasks.filter((t) => t !== task)
+    if (task.type === 'stocktake' && !s.tasks.some((t) => t.type === 'stocktake')) finishStocktake(s)
+    if (task.type === 'master') onMasterDone(s, task.customerId)
+    if (task.type === 'labels' && !s.tasks.some((t) => t.type === 'labels')) {
+      s.company.labelsDone = true
+      notify(s, 'すべての棚に棚番号ラベルを貼りました。商品の場所が番号で分かるようになりました', 'good')
+      card(s, 'labels')
+    }
+  }
+  w.taskId = null
+  w.steps = []
+  w.stepIndex = 0
+  w.move = null
+  w.carrying = 0
+  w.scanner = false
+  w.amr = false
+  if (!task) {
+    // 作業以外の手順（帰宅・昼休み・営業に出る）の終わり
+    if (w.state === 'away' && w.leaving) return clockOut(s, w)
+    if (w.state === 'lunch') {
+      if (secOfDay(s.time) >= config.staff.shift.lunchEnd) afterTask(s, w)
+      else w.doing = '昼休み'
+      return
+    }
+    if (w.state === 'sales') {
+      w.doing = '営業に出かけている'
+      return
+    }
+  }
+  afterTask(s, w)
+}
+
+function walk(from: Vec2, to: Vec2, w: Worker, label: string): Step {
+  const path = route(from, to)
+  return { kind: 'walk', path, dur: dur(w, walkSeconds(path)), label }
+}
+
+// ───────────── 手順を組み立てる ─────────────
+
+function buildSteps(s: GameState, w: Worker, task: Task): Step[] | null {
+  const m = modeOf(s, w)
+  switch (task.type) {
+    case 'inspect': {
+      const lot = s.staging.find((l) => l.id === task.lotId)!
+      lot.state = 'checking'
+      const cell = stagingCell(lot.cell)
+      if (lot.ret) {
+        const sec = returnInspectSec(s, w)
+        return [
+          walk(w.pos, cell, w, '入荷場へ（返品）'),
+          { kind: 'inspect', dur: dur(w, lot.actual * sec), label: sec < 60 ? `返品の検品（端末で元の注文を照会・${s.skus[lot.skuId].name}）` : `返品の検品（紙の控えから元の注文を探す・${s.skus[lot.skuId].name}）`, skuId: lot.skuId },
+        ]
+      }
+      const per = scanOn(s, w, 'inboundScan') ? O.inspectPerUnitScan : O.inspectPerUnit
+      return [
+        walk(w.pos, cell, w, '入荷場へ'),
+        { kind: 'inspect', dur: dur(w, lot.actual * per), label: `検品中（${s.skus[lot.skuId].name} ${lot.cases}箱）`, skuId: lot.skuId },
+      ]
+    }
+    case 'putaway': {
+      const lot = s.staging.find((l) => l.id === task.lotId)!
+      const sku = s.skus[lot.skuId]
+      const withCart = s.staff.filter((x) => x.state === 'busy' && s.tasks.find((t) => t.id === x.taskId)?.type === 'putaway').length
+      const cap = withCart < s.company.carts ? O.carryCasesCart : O.carryCasesNoCart
+      const dests = findPutawaySlots(s, lot, Math.min(lot.actual, cap * sku.unitsPerCase), m)
+      const room = dests.reduce((a, d) => a + d.room, 0)
+      let cases = Math.min(lot.cases, cap)
+      let qa = 0
+      for (; cases > 0; cases--) {
+        qa = cases === lot.cases ? lot.actual : Math.min(lot.actual, cases * sku.unitsPerCase)
+        if (qa <= room) break
+      }
+      if (cases === 0) return null
+      const qb = cases === lot.cases ? (lot.book ?? 0) : Math.min(lot.book ?? 0, cases * sku.unitsPerCase)
+      lot.state = 'moving'
+      const steps: Step[] = [
+        walk(w.pos, stagingCell(lot.cell), w, '入荷場へ'),
+        { kind: 'take', dur: dur(w, 10 * cases), label: `台車に積む（${cases}箱）`, cases, qty: qa, bookQty: qb },
+      ]
+      let pos = stagingCell(lot.cell)
+      let leftA = qa
+      let leftB = qb
+      const used = dests.filter((_, i) => dests.slice(0, i).reduce((a, d) => a + d.room, 0) < qa)
+      for (let i = 0; i < used.length; i++) {
+        const d = used[i]
+        const a = Math.min(leftA, d.room)
+        const b = i === used.length - 1 ? leftB : Math.min(leftB, a)
+        leftA -= a
+        leftB -= b
+        s.slots[d.slot.id].incoming += a
+        s.slots[d.slot.id].skuId = sku.id
+        steps.push(walk(pos, d.slot.access, w, `棚へ運ぶ（${d.slot.id}）`))
+        steps.push({ kind: 'put', dur: dur(w, O.putawayPerCase * Math.max(1, Math.ceil(a / sku.unitsPerCase))), label: `棚に入れる（${d.slot.id}）`, slotId: d.slot.id, qty: a, bookQty: b, skuId: sku.id, exp: lot.exp })
+        pos = d.slot.access
+      }
+      return steps
+    }
+    case 'pickpack':
+      return buildPickpack(s, w, task, m)
+    case 'master':
+      return [
+        walk(w.pos, s.layout.office, w, '事務所へ（WMS のマスタ登録）'),
+        { kind: 'master', dur: dur(w, masterSeconds(s, task.customerId)), label: task.customerId ? 'WMS に新しい荷主の商品マスタを登録中' : 'WMS に商品マスタ・棚マスタを登録中' },
+      ]
+    case 'relocate': {
+      const a = s.slots[task.fromSlotId!]
+      const b = s.slots[task.toSlotId!]
+      if (!a || !b || b.skuId !== null || b.actual > 0 || a.outgoing > 0 || a.incoming > 0) return null
+      return [
+        walk(w.pos, a.access, w, `AI の配置替え（${a.id} → ${b.id}）`),
+        { kind: 'search', dur: dur(w, 20), label: `移す物を確かめる（${a.id}）` },
+        walk(a.access, b.access, w, `運ぶ（→ ${b.id}）`),
+        { kind: 'relocate', dur: dur(w, 30), label: `棚に入れる（${b.id}）`, slotId: a.id },
+      ]
+    }
+    case 'cycle': {
+      const rack = s.racks.find((r) => r.id === task.rackId)
+      if (!rack) return null
+      const access = s.slots[rack.slotIds[1]].access
+      return [walk(w.pos, access, w, `循環棚卸へ（${rack.code}）`), { kind: 'count', dur: dur(w, rack.slotIds.length * O.stocktakePerSlot * (w.scanner ? 0.5 : 1)), label: `循環棚卸（ラック ${rack.code}）` }]
+    }
+    case 'stocktake':
+    case 'labels': {
+      const rack = s.racks.find((r) => r.id === task.rackId)!
+      const access = s.slots[rack.slotIds[1]].access
+      const n = rack.slotIds.length
+      return task.type === 'stocktake'
+        ? [walk(w.pos, access, w, `棚卸へ（${rack.code}）`), { kind: 'count', dur: dur(w, n * O.stocktakePerSlot), label: `棚卸中（ラック ${rack.code}）` }]
+        : [walk(w.pos, access, w, `ラベル貼りへ（${rack.code}）`), { kind: 'label', dur: dur(w, n * config.equipment.labels.secondsPerSlot), label: `棚番号ラベル貼り（${rack.code}）` }]
+    }
+  }
+}
+
+/** 棚入れできる場所があるか。同じ時刻の中では結果を使い回す（棚がいっぱいの時、人ごと・出来事ごとに全部の区画をなめない） */
+const putMemo = new WeakMap<GameState, { t: number; ok: Map<string, boolean> }>()
+function canPutaway(s: GameState, lot: StageLot, w: Worker): boolean {
+  let m = putMemo.get(s)
+  if (!m || m.t !== s.time) putMemo.set(s, (m = { t: s.time, ok: new Map() }))
+  const key = lot.skuId + (lot.exp ?? '')
+  let ok = m.ok.get(key)
+  if (ok === undefined) m.ok.set(key, (ok = findPutawaySlots(s, lot, 1, modeOf(s, w)).length > 0))
+  return ok
+}
+
+type Dest = { slot: Slot; room: number }
+
+/** 棚入れ先。同じ商品の区画に空きがあればそこ、なければ空いている区画（帳簿上も空のもの） */
+export function findPutawaySlots(s: GameState, lot: StageLot, qty: number, _m: Mode): Dest[] {
+  const sku = s.skus[lot.skuId]
+  const slots = slotList(s)
+  const out: Dest[] = []
+  let left = qty
+  // 期限管理があれば、期限の違う物は同じ区画に混ぜない（混ぜるとどれが古いか分からなくなる）
+  const sep = has(s, 'lot') && lot.exp !== undefined
+  const same = slots.filter((x) => x.skuId === sku.id && x.actual + x.incoming < sku.unitsPerSlot && (!sep || x.exp === lot.exp || (x.actual === 0 && x.incoming === 0)))
+  for (const x of same) {
+    if (left <= 0) break
+    const room = sku.unitsPerSlot - x.actual - x.incoming
+    out.push({ slot: x, room })
+    left -= room
+  }
+  if (left > 0) {
+    const empty = slots.filter((x) => x.skuId === null && x.actual === 0 && x.incoming === 0 && x.book === 0)
+    if (has(s, 'slotting') || has(s, 'aiSlotting')) {
+      // 売れ筋ほど梱包台に近い・取りやすい段へ（ロケーション最適化の指示）
+      const tx = s.tables[0]?.pos.x ?? 15
+      empty.sort((a, b) => Math.abs(a.access.x - tx) + a.level * 1.5 - (Math.abs(b.access.x - tx) + b.level * 1.5))
+      if (sku.weight < 0.2) empty.reverse()
+    } else {
+      empty.sort((a, b) => a.access.x - b.access.x || a.level - b.level || a.bay - b.bay)
+    }
+    for (const x of empty) {
+      if (left <= 0) break
+      out.push({ slot: x, room: sku.unitsPerSlot })
+      left -= sku.unitsPerSlot
+    }
+  }
+  return out
+}
+
+function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | null {
+  const orders = task.orderIds!.map((id) => s.orders.find((o) => o.id === id)!)
+  type Visit = { slot: Slot; qty: number; order: Order; skuId: string }
+  const visits: Visit[] = []
+  const reserved: Record<string, number> = {}
+  const ok: Order[] = []
+  const fefo = has(s, 'lot')
+  // 商品ごとの区画の索引（帳簿で探す／実物で探す）。注文の行ごとに全部の区画をなめない
+  const byBook = new Map<string, Slot[]>()
+  const byReal = new Map<string, Slot[]>()
+  for (const x of slotList(s)) {
+    if (x.bookSkuId) (byBook.get(x.bookSkuId) ?? byBook.set(x.bookSkuId, []).get(x.bookSkuId)!).push(x)
+    if (x.skuId) (byReal.get(x.skuId) ?? byReal.set(x.skuId, []).get(x.skuId)!).push(x)
+  }
+  for (const o of orders) {
+    const plan: Visit[] = []
+    let feasible = true
+    for (const line of o.lines) {
+      let left = line.qty
+      // 場所が分かっている（ラベル・WMS）なら帳簿で、分からないなら探して見つかる実物で
+      const cands = ((m === 'analog' ? byReal : byBook).get(line.skuId) ?? []).filter((x) =>
+        (m === 'analog'
+          ? x.skuId === line.skuId && x.actual - x.outgoing - (reserved[x.id] ?? 0) > 0
+          : x.bookSkuId === line.skuId && x.book - x.outgoing - (reserved[x.id] ?? 0) > 0) &&
+        (!fefo || shippable(s, x, o)),
+      )
+      // 期限管理：期限の近い物から出す（先に入った物から＝FEFO）
+      if (fefo) cands.sort((a, b) => (a.exp ?? 1e9) - (b.exp ?? 1e9))
+      for (const x of cands) {
+        if (left <= 0) break
+        const have = (m === 'analog' ? x.actual : x.book) - x.outgoing - (reserved[x.id] ?? 0)
+        const q = Math.min(have, left)
+        plan.push({ slot: x, qty: q, order: o, skuId: line.skuId })
+        left -= q
+      }
+      if (left > 0) feasible = false
+    }
+    if (!feasible) {
+      // 実物はあるが、ほかの人が取りに行く予定の分 → 今回は見送るだけ
+      const physical = o.lines.every((l) => (byReal.get(l.skuId) ?? []).filter((x) => x.skuId === l.skuId && (!fefo || shippable(s, x, o))).reduce((a, x) => a + x.actual, 0) >= l.qty)
+      if (!physical) backorder(s, o, '在庫が足りないため')
+      continue
+    }
+    for (const v of plan) reserved[v.slot.id] = (reserved[v.slot.id] ?? 0) + v.qty
+    visits.push(...plan)
+    ok.push(o)
+  }
+  if (ok.length === 0) return null
+  task.orderIds = ok.map((o) => o.id)
+  for (const o of ok) o.status = 'picking'
+  for (const v of visits) v.slot.outgoing += v.qty
+  const tableIn = { x: s.tables[0].pos.x, z: MAIN_AISLE_Z }
+  if (has(s, 'pickRoute')) {
+    // 効果：注文ごとに1回ずつ往復した場合と比べて、歩く時間がどれだけ減ったか
+    let single = 0
+    for (const o of ok) {
+      let p = w.pos
+      for (const v of visits.filter((x) => x.order === o)) {
+        single += walkSeconds(route(p, v.slot.access))
+        p = v.slot.access
+      }
+      single += walkSeconds(route(p, tableIn))
+    }
+    visits.sort((a, b) => a.slot.access.x - b.slot.access.x || a.slot.access.z - b.slot.access.z)
+    let batched = 0
+    let p = w.pos
+    for (const v of visits) {
+      batched += walkSeconds(route(p, v.slot.access))
+      p = v.slot.access
+    }
+    batched += walkSeconds(route(p, tableIn))
+    addEffect(s, 'pickRoute', single - batched)
+  }
+  if (has(s, 'slotting') || has(s, 'aiSlotting')) {
+    // 効果：商品のある棚の平均より梱包台に近ければ、その分の往復が減った（見込み）。AI 配置があれば AI の効果に数える
+    const stocked = slotList(s).filter((x) => x.actual > 0)
+    const avg = stocked.reduce((a, x) => a + Math.abs(x.access.x - tableIn.x), 0) / Math.max(1, stocked.length)
+    let saved = 0
+    for (const v of visits) saved += Math.max(0, avg - Math.abs(v.slot.access.x - tableIn.x))
+    addEffect(s, has(s, 'aiSlotting') ? 'aiSlotting' : 'slotting', (saved * 2) / O.walkSpeed)
+  }
+  // ロボット：取った物を運んでくれるので、人の歩きが減る。棚の場所の帳簿が違うと、違う棚へ行って待たされる
+  const robot = amrAvailable(s)
+  if (robot) w.amr = true
+  const cut = robot ? 1 - config.ai.amr.walkCut : 1
+  const steps: Step[] = []
+  let pos = w.pos
+  const search = searchSeconds(s, m)
+  if (s.company.wms === 'active') addEffect(s, 'core', (searchSeconds(s, baseMode(s)) - search) * visits.length)
+  for (const v of visits) {
+    const wk = walk(pos, v.slot.access, w, robot ? `ピッキングへ（${v.slot.id}・ロボットと一緒）` : `ピッキングへ（${v.slot.id}）`)
+    if (robot) {
+      const d = Math.max(1, Math.round(wk.dur * cut))
+      addEffect(s, 'amr', wk.dur - d)
+      wk.dur = d
+    }
+    steps.push(wk)
+    if (robot && amrWrongShelf(s)) {
+      s.kpi.aiMiss = (s.kpi.aiMiss ?? 0) + 1
+      steps.push({ kind: 'search', dur: config.ai.amr.wrongShelfSec, label: 'ロボットが違う棚へ行った（帳簿の場所が違う）' })
+    }
+    steps.push({ kind: 'search', dur: dur(w, search), label: m === 'analog' ? `商品を探している（${s.skus[v.skuId].name}）` : `棚番号で確認（${v.slot.id}）` })
+    const pickSec = v.order.b2b ? O.pickPerLine + config.part2.b2b.pickPerCase * Math.ceil(v.qty / s.skus[v.skuId].unitsPerCase) : O.pickPerLine + O.pickPerUnit * v.qty
+    steps.push({ kind: 'pick', dur: dur(w, pickSec), label: v.order.b2b ? `ケースで取る（${s.skus[v.skuId].name} ×${v.qty}）` : `ピッキング（${s.skus[v.skuId].name} ×${v.qty}）`, slotId: v.slot.id, qty: v.qty, orderId: v.order.id, skuId: v.skuId })
+    pos = v.slot.access
+  }
+  // 梱包台は、着いた時に空いているものを使う（空いていなければ待つ）
+  const toTable = walk(pos, tableIn, w, robot ? '梱包台へ（荷物はロボットが運ぶ）' : '梱包台へ')
+  if (robot) {
+    const d = Math.max(1, Math.round(toTable.dur * cut))
+    addEffect(s, 'amr', toTable.dur - d)
+    toTable.dur = d
+  }
+  steps.push(toTable)
+  steps.push({ kind: 'claim', dur: 1, label: '空いている梱包台を探す' })
+  return steps
+}
+
+function tableFront(t: { pos: Vec2 }): Vec2 {
+  return { x: t.pos.x, z: t.pos.z - 0.8 }
+}
+
+/** 梱包台を確保して、梱包 → 出荷場までの手順を足す。空いていなければ少し待ってもう一度 */
+function claimTable(s: GameState, w: Worker): void {
+  const task = s.tasks.find((t) => t.id === w.taskId)
+  if (!task) return
+  const table = freeTable(s)
+  if (!table) {
+    w.steps.splice(w.stepIndex + 1, 0, { kind: 'wait', dur: 30, label: '梱包台が空くのを待っている' }, { kind: 'claim', dur: 1, label: '空いている梱包台を探す' })
+    return
+  }
+  table.busyBy = w.id
+  task.tableId = table.id
+  const front = tableFront(table)
+  const steps: Step[] = [walk(w.pos, front, w, '梱包台へ')]
+  for (const id of task.orderIds ?? []) {
+    const o = s.orders.find((x) => x.id === id)
+    if (!o || o.status !== 'picking') continue
+    const units = o.lines.reduce((a, l) => a + l.qty, 0)
+    const scan = scanOn(s, w, 'shipScan')
+    const check = scan ? O.shipCheck.scan : O.shipCheck.visual
+    if (scan) addEffect(s, 'shipScan', O.shipCheck.visual - O.shipCheck.scan)
+    const label = has(s, 'shipLabel') ? -W.shipLabelSec : 0
+    if (label) addEffect(s, 'shipLabel', W.shipLabelSec)
+    // 法人：ケースのまま。そのかわり納品書・出荷案内がいる
+    let pack = o.b2b ? O.packPerOrder + 20 * Math.ceil(units / 12) : O.packPerOrder + O.packPerUnit * units
+    if (has(s, 'autoPack')) {
+      const cut = Math.round(pack * config.ai.autoPack.packCut)
+      addEffect(s, 'autoPack', cut)
+      pack -= cut
+    }
+    const paper = o.b2b ? b2bPaperSec(s) : 0
+    steps.push({
+      kind: 'pack', dur: dur(w, pack + check + label + paper),
+      label: `${has(s, 'autoPack') ? '自動梱包機で梱包' : '梱包'}（${scan ? 'バーコードで検品' : '目で検品'}${o.b2b ? (paper < 300 ? '・納品書は自動' : '・納品書を手で作成') : label ? '・送り状は自動印刷' : '・送り状を手書き'}）`,
+      orderId: o.id,
+    })
+  }
+  steps.push(walk(front, s.layout.outbound, w, '出荷場へ'))
+  steps.push({ kind: 'drop', dur: dur(w, 8 * Math.max(1, steps.length - 2)), label: '出荷場に置く' })
+  w.steps.splice(w.stepIndex + 1, 0, ...steps)
+}
+
+function backorder(s: GameState, o: Order, why: string): void {
+  if (o.status !== 'backorder') {
+    // 同じ注文は 1 回だけ数える（毎朝「出せるか」を試し直すため、何度もここに来る）
+    if (!o.bo) s.kpi.backorders++
+    o.bo = true
+    const c = s.customers.find((x) => x.id === o.customerId)!
+    if (once(s, `bo:${c.id}`, dayIndex(s.time))) notify(s, `${c.name} の注文が欠品で出せません（${why}）。入荷を待ちます`, 'warn')
+  }
+  o.status = 'backorder'
+}
+
+/** 毎朝：欠品の注文のうち、今なら出せるものを戻す */
+export function retryBackorders(s: GameState): void {
+  const have: Record<string, number> = {}
+  for (const sl of slotList(s)) if (sl.skuId) have[sl.skuId] = (have[sl.skuId] ?? 0) + sl.actual - sl.outgoing
+  for (const o of s.orders) {
+    if (o.status !== 'backorder') continue
+    if (o.lines.every((l) => (have[l.skuId] ?? 0) >= l.qty)) {
+      o.status = 'waiting'
+      for (const l of o.lines) have[l.skuId] -= l.qty
+    }
+  }
+}
+
+/** 入荷で在庫が増えたら、欠品の注文をもう一度出せるようにする */
+export function releaseBackorders(s: GameState, skuId: string): void {
+  for (const o of s.orders) if (o.status === 'backorder' && o.lines.some((l) => l.skuId === skuId)) o.status = 'waiting'
+}
+
+function errorRate(s: GameState, w: Worker, kind: 'count' | 'pick' | 'forget', withoutWms = false): number {
+  const e = config.errors
+  const core = s.company.wms === 'active' && !withoutWms
+  if (kind === 'count') return !withoutWms && scanOn(s, w, 'inboundScan') ? e.countPerCase.wms : e.countPerCase.analog
+  if (kind === 'forget') return core ? (w.scanner ? 0 : W.coreForget) : e.forgetRecord[baseMode(s)]
+  if (!withoutWms && scanOn(s, w, 'pickScan')) return e.pickPerLine.wms
+  if (core || s.company.labelsDone) return e.pickPerLine.labels
+  return e.pickPerLine.analog + e.pickPerLine.perSku * skuCountInWarehouse(s)
+}
+
+/** 在庫表に書き忘れたか（WMS があれば、なかった場合との差を「防いだ見込み」に足す） */
+function forgot(s: GameState, w: Worker): boolean {
+  const p = errorRate(s, w, 'forget')
+  if (s.company.wms === 'active') addEffect(s, 'core', 0, errorRate(s, w, 'forget', true) - p)
+  return rng.chance(s, p)
+}
+
+// ───────────── 手順の効果 ─────────────
+
+function applyEffect(s: GameState, w: Worker, st: Step): void {
+  const task = s.tasks.find((t) => t.id === w.taskId)
+  switch (st.kind) {
+    case 'inspect': {
+      const lot = s.staging.find((l) => l.id === task?.lotId)
+      if (!lot) return
+      if (lot.ret) return inspectReturn(s, w, lot)
+      const sku = s.skus[lot.skuId]
+      if (scanOn(s, w, 'inboundScan')) addEffect(s, 'inboundScan', lot.actual * (O.inspectPerUnit - O.inspectPerUnitScan), lot.cases * (config.errors.countPerCase.analog - config.errors.countPerCase.wms))
+      let counted = lot.actual
+      for (let i = 0; i < lot.cases; i++) if (rng.chance(s, errorRate(s, w, 'count'))) counted += rng.chance(s, 0.5) ? 1 : -1
+      counted = Math.max(0, counted)
+      lot.book = counted
+      lot.state = 'checked'
+      s.kpi.unitsInspected += lot.actual
+      const c = s.customers.find((x) => x.id === lot.customerId)!
+      record(s, c.id, 'inbound', counted, counted * c.prices.inboundPerUnit)
+      const ib = s.inbounds.find((x) => x.id === lot.inboundId)
+      const line = ib?.lines.find((l) => l.skuId === lot.skuId)
+      if (line && line.actual < line.declared && counted === lot.actual && once(s, `short:${ib!.id}:${lot.skuId}`, 0))
+        notify(s, `検品で数量不足を発見：${sku.name}（伝票 ${line.declared}個 → 実際 ${line.actual}個）。顧客に報告しました`, 'info')
+      card(s, 'firstInbound')
+      return
+    }
+    case 'take': {
+      const lot = s.staging.find((l) => l.id === task?.lotId)
+      if (!lot) return
+      const qb = st.bookQty ?? 0
+      lot.cases -= st.cases!
+      lot.actual -= st.qty!
+      lot.book = (lot.book ?? 0) - qb
+      w.carrying = st.cases!
+      if (lot.cases <= 0) {
+        s.staging = s.staging.filter((l) => l !== lot)
+        const ib = s.inbounds.find((x) => x.id === lot.inboundId)
+        if (ib && !s.staging.some((l) => l.inboundId === ib.id)) ib.status = 'done'
+      } else lot.state = 'checked'
+      return
+    }
+    case 'put': {
+      const sl = s.slots[st.slotId!]
+      mergeExp(sl, st.exp, st.qty!)
+      sl.actual += st.qty!
+      sl.incoming -= st.qty!
+      sl.skuId = st.skuId!
+      if (!forgot(s, w)) {
+        sl.book += st.bookQty ?? 0
+        sl.bookSkuId = st.skuId!
+      } else if (sl.bookSkuId === null) sl.bookSkuId = st.skuId!
+      w.carrying = Math.max(0, w.carrying - Math.ceil(st.qty! / s.skus[st.skuId!].unitsPerCase))
+      releaseBackorders(s, st.skuId!)
+      return
+    }
+    case 'claim':
+      return claimTable(s, w)
+    case 'pick':
+      return pickEffect(s, w, st)
+    case 'pack':
+      return packEffect(s, w, st)
+    case 'drop': {
+      for (const id of task?.orderIds ?? []) {
+        const o = s.orders.find((x) => x.id === id)
+        if (!o || o.status !== 'picking') continue
+        o.status = 'packed'
+        s.parcels.push({ id: `p${s.idSeq++}`, orderId: o.id, cell: s.parcels.length })
+      }
+      w.carrying = 0
+      const table = s.tables.find((t) => t.id === task?.tableId)
+      if (table) table.busyBy = null
+      return
+    }
+    case 'count':
+      return task?.type === 'cycle' ? cycleCountRack(s, task) : countRack(s, task!)
+    case 'relocate':
+      if (task?.fromSlotId && task.toSlotId) relocate(s, task.fromSlotId, task.toSlotId)
+      return
+    case 'putback': {
+      const sl = s.slots[st.slotId!]
+      mergeExp(sl, st.exp, st.qty!)
+      sl.actual += st.qty!
+      if (sl.skuId === null) sl.skuId = st.skuId!
+      return
+    }
+  }
+}
+
+function freeIfEmpty(sl: Slot): void {
+  if (sl.actual === 0 && sl.incoming === 0) {
+    sl.skuId = null
+    sl.exp = null
+    sl.expQty = 0
+    sl.exp2 = null
+  }
+  if (sl.book <= 0) {
+    sl.book = 0
+    sl.bookSkuId = null
+  }
+}
+
+function pickEffect(s: GameState, w: Worker, st: Step): void {
+  const o = s.orders.find((x) => x.id === st.orderId)
+  if (!o || o.status !== 'picking') return
+  const sl = s.slots[st.slotId!]
+  const need = st.qty!
+  sl.outgoing = Math.max(0, sl.outgoing - need)
+  // 取り間違い：隣の似た商品を取ってしまう（帳簿は頼まれた商品が減ったことになる）
+  const pickP = errorRate(s, w, 'pick')
+  if (scanOn(s, w, 'pickScan')) addEffect(s, 'pickScan', 0, errorRate(s, w, 'pick', true) - pickP)
+  if (rng.chance(s, pickP)) {
+    const wrong = slotList(s).find((x) => x.rackId === sl.rackId && x.skuId && x.skuId !== st.skuId && x.actual >= need && s.skus[x.skuId].customerId === o.customerId)
+    if (wrong) {
+      const wrongExp = takeExp(s, wrong, need)
+      wrong.actual -= need
+      const wrongSku = wrong.skuId!
+      freeIfEmpty(wrong)
+      if (!forgot(s, w)) sl.book -= need
+      freeIfEmpty(sl)
+      o.picked.push({ skuId: wrongSku, qty: need, slotId: wrong.id, exp: wrongExp })
+      o.wrong = true
+      w.carrying++
+      return
+    }
+  }
+  const take = sl.skuId === st.skuId ? Math.min(sl.actual, need) : 0
+  const takenExp = takeExp(s, sl, take)
+  sl.actual -= take
+  if (take > 0) o.picked.push({ skuId: st.skuId!, qty: take, slotId: sl.id, exp: takenExp })
+  if (take === need) {
+    if (!forgot(s, w)) sl.book -= need
+    freeIfEmpty(sl)
+    w.carrying++
+    return
+  }
+  // 帳簿ではあるはずなのに棚にない → 倉庫中を探す
+  sl.book = sl.actual
+  freeIfEmpty(sl)
+  s.kpi.shortageFound++
+  s.progress.incidents++
+  card(s, 'shortage')
+  const c = s.customers.find((x) => x.id === o.customerId)!
+  changeSatisfaction(c, config.customers.satisfaction.shortageFound)
+  let left = need - take
+  for (const x of slotList(s)) {
+    if (left <= 0) break
+    if (x.skuId !== st.skuId || x.actual <= 0 || x === sl) continue
+    const q = Math.min(x.actual, left)
+    const xe = takeExp(s, x, q)
+    x.actual -= q
+    x.book = Math.max(0, x.book - q)
+    o.picked.push({ skuId: st.skuId!, qty: q, slotId: x.id, exp: xe })
+    left -= q
+    freeIfEmpty(x)
+  }
+  if (once(s, `sf:${st.skuId}`, dayIndex(s.time)))
+    notify(s, `在庫表では ${sl.id} に ${s.skus[st.skuId!].name} があるはずなのに見つかりません。倉庫中を探しています`, 'warn')
+  const extra: Step[] = [{ kind: 'search', dur: O.shortageSearch, label: '見つからない商品を倉庫中で探している' }]
+  if (left > 0) {
+    // 出せないので取った物を戻して欠品にする
+    for (const p of o.picked) {
+      const back = s.slots[p.slotId]
+      mergeExp(back, p.exp, p.qty)
+      back.actual += p.qty
+      back.skuId = p.skuId
+    }
+    o.picked = []
+    o.wrong = false
+    backorder(s, o, '帳簿と実際の在庫が違っていた')
+    const task = s.tasks.find((t) => t.id === w.taskId)
+    if (task) task.orderIds = task.orderIds!.filter((id) => id !== o.id)
+    // この注文の残りの手順を取り除く（取り出し予定も戻す）
+    for (const x of w.steps.slice(w.stepIndex + 1)) if (x.orderId === o.id && x.kind === 'pick') s.slots[x.slotId!].outgoing = Math.max(0, s.slots[x.slotId!].outgoing - x.qty!)
+    w.steps = w.steps.filter((x, i) => i <= w.stepIndex || x.orderId !== o.id || x.kind === 'walk')
+  }
+  w.steps.splice(w.stepIndex + 1, 0, ...extra)
+}
+
+function packEffect(s: GameState, w: Worker, st: Step): void {
+  const o = s.orders.find((x) => x.id === st.orderId)
+  if (!o || o.status !== 'picking') return
+  s.company.boxes = Math.max(0, s.company.boxes - 1)
+  if (!o.wrong) return
+  const scan = scanOn(s, w, 'shipScan')
+  const catchP = scan ? config.errors.shipCheckCatch.wms : config.errors.shipCheckCatch.analog
+  if (scan) addEffect(s, 'shipScan', 0, config.errors.shipCheckCatch.wms - config.errors.shipCheckCatch.analog)
+  if (!rng.chance(s, catchP)) return
+  // 出荷前の検品で気づいた → 間違えた物を戻して正しい物を取り直す
+  s.kpi.caughtAtCheck++
+  const table = s.tables.find((t) => t.busyBy === w.id)
+  const tablePos = table ? tableFront(table) : w.pos
+  const fix: Step[] = []
+  const wrongPicks = o.picked.filter((p) => !o.lines.some((l) => l.skuId === p.skuId))
+  o.picked = o.picked.filter((p) => !wrongPicks.includes(p))
+  o.wrong = false
+  let pos = tablePos
+  for (const p of wrongPicks) {
+    const sl = s.slots[p.slotId]
+    fix.push(walk(pos, sl.access, w, '間違えた商品を戻しに行く'))
+    fix.push({ kind: 'putback', dur: dur(w, 15), label: '棚に戻す', slotId: sl.id, qty: p.qty, skuId: p.skuId, exp: p.exp ?? undefined })
+    pos = sl.access
+  }
+  for (const line of o.lines) {
+    const got = o.picked.filter((p) => p.skuId === line.skuId).reduce((a, p) => a + p.qty, 0)
+    if (got >= line.qty) continue
+    const sl = slotList(s).find((x) => x.skuId === line.skuId && x.actual - x.outgoing >= line.qty - got)
+    if (!sl) continue
+    sl.outgoing += line.qty - got
+    fix.push(walk(pos, sl.access, w, '正しい商品を取りに行く'))
+    fix.push({ kind: 'pick', dur: dur(w, O.pickPerLine), label: '取り直し', slotId: sl.id, qty: line.qty - got, orderId: o.id, skuId: line.skuId })
+    pos = sl.access
+  }
+  fix.push(walk(pos, tablePos, w, '梱包台へ戻る'))
+  fix.push({ kind: 'pack', dur: dur(w, 60), label: '詰め直し', orderId: o.id })
+  w.steps.splice(w.stepIndex + 1, 0, ...fix)
+  if (once(s, 'caught', dayIndex(s.time))) notify(s, '出荷前の検品で取り間違いに気づき、取り直しました', 'info')
+}
+
+function countRack(s: GameState, task: Task): void {
+  const rack = s.racks.find((r) => r.id === task.rackId)
+  if (!rack || !s.stocktake) return
+  for (const id of rack.slotIds) {
+    const sl = s.slots[id]
+    if (sl.bookSkuId) s.stocktake.diffs[sl.bookSkuId] = (s.stocktake.diffs[sl.bookSkuId] ?? 0) + sl.book
+    if (sl.skuId) s.stocktake.diffs[sl.skuId] = (s.stocktake.diffs[sl.skuId] ?? 0) - sl.actual
+    if (sl.book !== sl.actual || (sl.actual > 0 && sl.bookSkuId !== sl.skuId)) s.kpi.stocktakeDiff++
+    sl.book = sl.actual
+    sl.bookSkuId = sl.actual > 0 ? sl.skuId : null
+  }
+}
+
+/** 日付が変わる前に、出荷場の荷物を集荷する */
+export function pickup(s: GameState): void {
+  const today = dayIndex(s.time)
+  let n = 0
+  const byCustomer: Record<string, { n: number; late: number }> = {}
+  for (const p of s.parcels) {
+    const o = s.orders.find((x) => x.id === p.orderId)!
+    o.status = 'shipped'
+    o.shippedT = s.time
+    const c = s.customers.find((x) => x.id === o.customerId)!
+    const units = o.picked.reduce((a, l) => a + l.qty, 0)
+    for (const p of o.picked) s.counters.unitsOut[p.skuId] = (s.counters.unitsOut[p.skuId] ?? 0) + p.qty
+    if (!o.reship) s.counters.shippedOrders++
+    s.kpi.ordersShipped++
+    s.kpi.unitsShipped += units
+    c.stats.shipped++
+    if (!o.reship) {
+      const extra = Math.max(0, units - 1)
+      record(s, c.id, 'pickpack', 1, c.prices.pickPackPerOrder + extra * c.prices.extraUnit)
+    }
+    const day = (byCustomer[c.id] ??= { n: 0, late: 0 })
+    day.n++
+    if (o.dueDay >= today) s.kpi.onTime++
+    else {
+      s.kpi.late++
+      c.stats.late++
+      day.late++
+      card(s, 'late')
+    }
+    if (o.wrong) schedule(s, s.time + config.operations.complaintDelayDays * 86400, 'complaint', { id: o.id })
+    if (o.b2b) {
+      s.kpi.b2bOrders = (s.kpi.b2bOrders ?? 0) + 1
+      card(s, 'b2b')
+    }
+    checkShippedExpiry(s, o, c)
+    maybeReturn(s, o, c)
+    n++
+  }
+  s.parcels = []
+  // 満足度：その日の遅れの割合で上下（1日で大きく動きすぎないように）
+  const sat = config.customers.satisfaction
+  for (const [cid, d] of Object.entries(byCustomer)) {
+    const c = s.customers.find((x) => x.id === cid)!
+    changeSatisfaction(c, d.late === 0 ? sat.onTimeDay : -sat.lateDayMax * Math.min(1, (2 * d.late) / d.n))
+  }
+  // 出荷済みの注文は 4 日たったら捨てる（クレームは 2 日後に来る）。保存と毎回の検索を軽くする
+  s.orders = s.orders.filter((o) => o.status !== 'shipped' || o.shippedT! > s.time - 4 * 86400)
+  if (n > 0) {
+    notify(s, `配送会社が ${n} 件の荷物を集荷しました`, 'info')
+    card(s, 'firstShip')
+  }
+}
+
+/** 誤出荷のクレーム：満足度が下がり、再発送の費用と作業がかかる（再発送は無料） */
+export function complaint(s: GameState, orderId: string): void {
+  const o = s.orders.find((x) => x.id === orderId)
+  if (!o) return
+  const c = s.customers.find((x) => x.id === o.customerId)!
+  s.kpi.misShip++
+  c.stats.misShip++
+  c.monthMisShip++
+  s.progress.incidents++
+  changeSatisfaction(c, config.customers.satisfaction.misShip)
+  post(s, `${c.name}：誤出荷の再発送費`, [['expMisship', config.operations.reshipCost, 0], ['cash', 0, config.operations.reshipCost]], { tag: '誤出荷の対応' })
+  const today = dayIndex(s.time)
+  s.orders.push({
+    id: `o${s.idSeq++}`, customerId: c.id, lines: o.lines.map((l) => ({ ...l })), receivedT: s.time,
+    dueDay: nextBusinessDay(today), status: 'waiting', picked: [], wrong: false, reship: true, shippedT: null,
+  })
+  notify(s, `${c.name} から「頼んだ物と違う商品が届いた」とクレーム。無料で再発送します（満足度 ${Math.round(c.satisfaction)}）`, 'bad')
+  card(s, 'misship')
+}

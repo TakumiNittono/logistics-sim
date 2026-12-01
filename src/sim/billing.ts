@@ -1,0 +1,116 @@
+/** 作業実績 → 売上計上（未請求売掛金）→ 月末の請求（売掛金）→ 入金（ADR-0006） */
+import { config, DAY, HOUR } from './config'
+import * as rng from './rng'
+import { addEffect, has } from './wms'
+import { dateAfterMonths, dayIndex, monthKey, toDate } from './calendar'
+import { post } from './ledger'
+import { card, notify } from './notify'
+import { schedule } from './queue'
+import type { AccountId, GameState, WorkRecord } from './types'
+
+const REV: Record<WorkRecord['kind'], AccountId> = {
+  base: 'revBase',
+  inbound: 'revInbound',
+  storage: 'revStorage',
+  pickpack: 'revPickPack',
+  returns: 'revReturn',
+}
+const LABEL: Record<WorkRecord['kind'], string> = {
+  base: '基本料',
+  inbound: '入荷検品',
+  storage: '保管料',
+  pickpack: 'ピッキング・梱包',
+  returns: '返品処理',
+}
+
+/** 作業実績を 1 件足す。同じ日・同じ顧客・同じ種類はまとめる */
+export function record(s: GameState, customerId: string, kind: WorkRecord['kind'], qty: number, amount: number): void {
+  if (amount <= 0) return
+  // 紙の控えを集計する時の付け漏れ（請求データ連携があれば起きない）。基本料は契約書どおりなので漏れない
+  if (kind !== 'base') {
+    if (has(s, 'billing')) addEffect(s, 'billing', 0, amount * config.wms.billingLeakRate)
+    else if (rng.chance(s, config.wms.billingLeakRate)) {
+      s.wms.billingLeak += amount
+      if (kind === 'pickpack') s.counters.leakedPickpack = (s.counters.leakedPickpack ?? 0) + qty
+      return
+    }
+  }
+  const day = dayIndex(s.time)
+  const r = s.workRecords.find((x) => !x.posted && x.customerId === customerId && x.kind === kind && x.day === day)
+  if (r) {
+    r.qty += qty
+    r.amount += amount
+  } else {
+    s.workRecords.push({ id: `wr${s.idSeq++}`, customerId, day, kind, qty, amount, posted: false, invoiceId: null })
+  }
+}
+
+/** まだ売上にしていない実績を仕訳にする（1日の終わり）。posted の印で二重計上を防ぐ */
+export function postRecords(s: GameState): void {
+  const groups = new Map<string, WorkRecord[]>()
+  for (const r of s.workRecords) {
+    if (r.posted) continue
+    const k = r.customerId
+    groups.set(k, [...(groups.get(k) ?? []), r])
+  }
+  for (const [cid, rs] of groups) {
+    const c = s.customers.find((x) => x.id === cid)!
+    const byKind = new Map<WorkRecord['kind'], number>()
+    for (const r of rs) byKind.set(r.kind, (byKind.get(r.kind) ?? 0) + r.amount)
+    const total = rs.reduce((a, r) => a + r.amount, 0)
+    const lines: Array<[AccountId, number, number]> = [['unbilledAR', total, 0]]
+    for (const [k, amt] of byKind) lines.push([REV[k], 0, amt])
+    post(s, `${c.name}：${[...byKind.keys()].map((k) => LABEL[k]).join('・')}の売上`, lines, { tag: '売上の計上' })
+    for (const r of rs) r.posted = true
+    c.stats.revenue += total
+  }
+}
+
+/** 月末：その月の売上を締めて請求書を出す。invoiceId の印で二重請求を防ぐ */
+export function issueInvoices(s: GameState): void {
+  const month = monthKey(s.time)
+  const g = toDate(s.time)
+  for (const c of s.customers) {
+    const rs = s.workRecords.filter((r) => r.customerId === c.id && r.posted && r.invoiceId === null)
+    const amount = rs.reduce((a, r) => a + r.amount, 0)
+    if (amount <= 0) continue
+    const dueT = dateAfterMonths(g.y, g.m, c.payTerms.monthsAfter, c.payTerms.day) + 10 * HOUR
+    const inv = { id: `inv${s.idSeq++}`, customerId: c.id, month, amount, issuedT: s.time, dueT, paidT: null }
+    s.invoices.push(inv)
+    for (const r of rs) r.invoiceId = inv.id
+    post(s, `${c.name} に ${g.m}月分を請求`, [['ar', amount, 0], ['unbilledAR', 0, amount]], { tag: '請求' })
+    schedule(s, dueT, 'invoiceDue', { id: inv.id })
+    const due = toDate(dueT)
+    notify(s, `${c.name} に ${g.m}月分 ${amount.toLocaleString()}円を請求しました（入金は ${due.m}月${due.d}日）`, 'info')
+  }
+  card(s, 'firstInvoice')
+}
+
+export function receivePayment(s: GameState, invoiceId: string): void {
+  const inv = s.invoices.find((i) => i.id === invoiceId)
+  if (!inv || inv.paidT !== null) return
+  inv.paidT = s.time
+  const c = s.customers.find((x) => x.id === inv.customerId)!
+  if (inv.factored) {
+    // ファクタリングで売った請求書：お客さんのお金は買い取った会社へ（自社の現金は増えない）
+    notify(s, `${c.name} の ${inv.month.slice(5)}月分は、ファクタリング会社へ入金されました`, 'info')
+    return
+  }
+  post(s, `${c.name} から ${inv.month.slice(5)}月分の入金`, [['cash', inv.amount, 0], ['ar', 0, inv.amount]], { cf: 'operating', tag: '顧客からの入金' })
+  notify(s, `${c.name} から ${inv.amount.toLocaleString()}円が入金されました`, 'good')
+  card(s, 'firstPayment')
+}
+
+/** 月末の基本料（契約した月は日割り） */
+export function baseFees(s: GameState): void {
+  const g = toDate(s.time)
+  const monthStart = s.time - (g.d - 1) * DAY - (s.time % DAY)
+  const days = g.d
+  for (const c of s.customers) {
+    if (c.status !== 'active' || c.startT === null) continue
+    const from = Math.max(c.startT, monthStart)
+    const activeDays = Math.max(0, Math.round((s.time - from) / DAY))
+    const fee = Math.floor((c.prices.baseFee * Math.min(days, activeDays)) / days)
+    record(s, c.id, 'base', 1, fee)
+  }
+}

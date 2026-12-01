@@ -1,0 +1,380 @@
+/** 顧客（荷主）：見込み客の生成・見積・契約・満足度・補充の発注 */
+import { config, DAY, HOUR } from './config'
+import { addBusinessDays, dayIndex, nextBusinessDay, toDate } from './calendar'
+import { schedule } from './queue'
+import * as rng from './rng'
+import type { Customer, GameState, Inbound, PriceList, Sku } from './types'
+import { notify } from './notify'
+import { totalSlots, usedSlots } from './warehouse'
+import { inboundExp } from './part2'
+
+type Template = {
+  key: string
+  names: string[]
+  industry: string
+  description: string
+  skus: number
+  monthlyOrders: number
+  unitsPerOrder: number
+  unitsPerCase: number
+  unitsPerSlot: number
+  value: number
+  priceFactor: number
+  payTerms: Customer['payTerms']
+  itemNames: string[]
+  minStage: number
+  /** 第2部（docs/07） */
+  shelfDays?: number
+  returnRate?: number
+  b2b?: boolean
+  /** この会社ランクから来る */
+  minRank?: number
+  /** 名前を使い切ったあと、作る名前の後ろにつける言葉 */
+  suffixes?: string[]
+  /** 料金の上書き（法人など） */
+  pickPack?: number
+  extraUnit?: number
+}
+
+const MONTH_END = { monthsAfter: 1, day: 0, label: '月末締め・翌月末払い' }
+
+/** 顧客のひな形（すべて架空） */
+export const TEMPLATES: Template[] = [
+  {
+    key: 'health',
+    names: ['ひだまり健康食品'],
+    industry: '健康食品の通販',
+    description: '青汁やサプリをネットで売る小さな会社。社長が自分で発送していたが、手が回らなくなった。',
+    skus: 24, monthlyOrders: 600, unitsPerOrder: 1.3, unitsPerCase: 24, unitsPerSlot: 48, value: 800, priceFactor: 1,
+    payTerms: MONTH_END,
+    itemNames: ['青汁', '黒酢', '乳酸菌', 'ビタミンC', 'コラーゲン', 'DHA', '酵素', 'しょうが湯'],
+    minStage: 0,
+    shelfDays: 180, returnRate: 0.02, suffixes: ['健康食品', 'ヘルスケア', '自然食品'],
+  },
+  {
+    key: 'apparel',
+    names: ['ノースリーフ', 'ことりのふく', 'アトリエ灯'],
+    industry: 'アパレルのネットショップ',
+    description: 'サイズと色の組み合わせで商品の種類が多い。1つずつの数は少ない。',
+    skus: 60, monthlyOrders: 450, unitsPerOrder: 1.5, unitsPerCase: 20, unitsPerSlot: 30, value: 2500, priceFactor: 1.1,
+    payTerms: MONTH_END,
+    itemNames: ['Tシャツ', 'パーカー', 'デニム', 'スカート', 'シャツ', 'ニット'],
+    minStage: 0,
+    returnRate: 0.1, suffixes: ['ウェア', 'アパレル', 'ストア'],
+  },
+  {
+    key: 'cosme',
+    names: ['ルミエ化粧品', 'しずく堂コスメ'],
+    industry: '化粧品メーカー',
+    description: '小さくて似た見た目の商品が多い。取り間違いに厳しい。',
+    skus: 40, monthlyOrders: 800, unitsPerOrder: 1.6, unitsPerCase: 48, unitsPerSlot: 72, value: 600, priceFactor: 1.05,
+    payTerms: MONTH_END,
+    itemNames: ['化粧水', '乳液', '美容液', 'クレンジング', 'リップ', 'ファンデ'],
+    minStage: 1,
+    shelfDays: 365, returnRate: 0.03, suffixes: ['コスメ', '化粧品', 'ビューティー'],
+  },
+  {
+    key: 'zakka',
+    names: ['こまち雑貨店', 'まるい生活道具'],
+    industry: '雑貨のネットショップ',
+    description: '商品の種類がとても多く、1つずつはあまり売れない。保管の場所を食う。',
+    skus: 80, monthlyOrders: 300, unitsPerOrder: 1.4, unitsPerCase: 12, unitsPerSlot: 18, value: 900, priceFactor: 1,
+    payTerms: MONTH_END,
+    itemNames: ['マグカップ', '皿', 'タオル', 'ノート', 'キャンドル', '箸'],
+    minStage: 1,
+    returnRate: 0.03, suffixes: ['雑貨店', '生活道具', 'インテリア'],
+  },
+  {
+    key: 'supple',
+    names: ['げんき畑', 'あさやけ青汁'],
+    industry: '健康食品メーカー',
+    description: '商品の種類は少ないが、出荷が多い。手が速い倉庫を求めている。',
+    skus: 15, monthlyOrders: 1000, unitsPerOrder: 1.2, unitsPerCase: 30, unitsPerSlot: 60, value: 700, priceFactor: 0.95,
+    payTerms: MONTH_END,
+    itemNames: ['青汁', '大麦若葉', 'ケール', '酵素', 'もち麦'],
+    minStage: 1,
+    shelfDays: 150, returnRate: 0.015, suffixes: ['ファーム', '青汁本舗', '食品'],
+  },
+  {
+    key: 'big',
+    names: ['メガマート通販（の一部）'],
+    industry: '大手通販会社',
+    description: '量はとても多いが、単価は安く、支払いも遅い。断るのも経営判断。',
+    skus: 50, monthlyOrders: 2200, unitsPerOrder: 1.2, unitsPerCase: 30, unitsPerSlot: 60, value: 1000, priceFactor: 0.8,
+    payTerms: { monthsAfter: 2, day: 10, label: '月末締め・翌々月10日払い' },
+    itemNames: ['日用品', '洗剤', 'ティッシュ', '飲料', '食品'],
+    minStage: 2,
+    shelfDays: 150, returnRate: 0.02, suffixes: ['通販（の一部）'],
+  },
+  {
+    key: 'wholesale',
+    names: ['みなと食品卸', 'さくら薬局チェーン', 'あおぞらスーパー'],
+    industry: '卸・店舗への補充（法人）',
+    description: 'スーパーや薬局の店舗へ、ケース単位でまとめて納品する。注文は少ないが 1 件が大きく、納品書と納品期限（1/3 ルール）に厳しい。',
+    skus: 30, monthlyOrders: 120, unitsPerOrder: 60, unitsPerCase: 12, unitsPerSlot: 96, value: 300, priceFactor: 1,
+    payTerms: MONTH_END,
+    itemNames: ['お茶', 'カップ麺', 'レトルトカレー', '洗剤', 'ティッシュ', 'のど飴'],
+    minStage: 2,
+    shelfDays: 120, b2b: true, minRank: 2, suffixes: ['食品卸', '商事', 'チェーン（店舗補充）'],
+    pickPack: 3_000, extraUnit: 10,
+  },
+  {
+    key: 'mega',
+    names: ['ギャラクシー通販', 'ひかりマーケット'],
+    industry: '急成長の大型ネット通販',
+    description: '毎月の出荷がとても多い。WMS とロボットがないと回らない規模。単価は安く、支払いは翌々月。',
+    skus: 120, monthlyOrders: 3500, unitsPerOrder: 1.3, unitsPerCase: 24, unitsPerSlot: 72, value: 1200, priceFactor: 0.85,
+    payTerms: { monthsAfter: 2, day: 10, label: '月末締め・翌々月10日払い' },
+    itemNames: ['日用品', 'コスメ', '食品', '家電小物', '本', 'おもちゃ', '文房具'],
+    minStage: 2,
+    shelfDays: 240, returnRate: 0.04, minRank: 4, suffixes: ['通販', 'マーケット', 'モール'],
+  },
+  {
+    key: 'global',
+    names: ['サクラ越境EC', 'ジャパンセレクト'],
+    industry: '海外向けネット通販（越境EC）',
+    description: '日本の商品を海外へ。種類がとても多く、返品も多い。海外の祝日で波がある。',
+    skus: 160, monthlyOrders: 2500, unitsPerOrder: 1.8, unitsPerCase: 20, unitsPerSlot: 40, value: 2000, priceFactor: 1.15,
+    payTerms: MONTH_END,
+    itemNames: ['抹茶', '包丁', '文具', 'コスメ', 'お菓子', '手ぬぐい', '漫画'],
+    minStage: 2,
+    shelfDays: 300, returnRate: 0.06, minRank: 5, suffixes: ['越境EC', 'グローバル', 'セレクト'],
+  },
+]
+
+/** 名前を使い切ったあとに作る名前の頭（すべて架空） */
+const PREFIX = ['あおば', 'かもめ', 'ひなた', 'みどり', 'そよかぜ', 'つばさ', 'こはる', 'あかね', 'ゆずは', 'しろくま', 'ほしぞら', 'わかば', 'すずらん', 'あさひ', 'はやて', 'もみじ', 'いろは', 'みなも', 'くすのき', 'なごみ']
+
+const COLORS = ['#e07a5f', '#3d85c6', '#81b29a', '#f2cc8f', '#9b72cf', '#e6739f', '#5fb3b3', '#d4a373']
+
+function vary(s: GameState, base: number, pct: number): number {
+  return base * (1 + (rng.next(s) * 2 - 1) * pct)
+}
+
+function freshName(s: GameState, t: Template, used: Set<string>): string | null {
+  const own = t.names.find((n) => !used.has(n))
+  if (own) return own
+  // 第2部：名前を作る（ずっと新しい荷主が来るように）
+  if (!s.career?.part2 || !t.suffixes) return null
+  for (let i = 0; i < 12; i++) {
+    const n = `${rng.pick(s, PREFIX)}${rng.pick(s, t.suffixes)}`
+    if (!used.has(n)) return n
+  }
+  return null
+}
+
+export function makeProspect(s: GameState, tutorial = false): Customer | null {
+  const stage = s.progress.stage
+  const rank = s.career?.rank ?? 0
+  const used = new Set(s.customers.filter((c) => c.status === 'active' || c.status === 'prospect').map((c) => c.name))
+  const pool = tutorial
+    ? TEMPLATES.filter((t) => t.key === 'health')
+    : TEMPLATES.filter((t) => t.minStage <= stage && (t.minRank ?? 0) <= rank && (!t.minRank || s.career?.part2) && freshName(s, t, used) !== null)
+  if (pool.length === 0) return null
+  const t = rng.pick(s, pool)
+  const name = tutorial ? t.names[0] : freshName(s, t, used)!
+  const id = `c${s.idSeq++}`
+  const f = tutorial ? 1 : vary(s, t.priceFactor, 0.08)
+  const p = config.pricing
+  const prices: PriceList = {
+    baseFee: Math.round((p.baseFee * f) / 1000) * 1000,
+    inboundPerUnit: Math.max(10, Math.round(p.inboundPerUnit * f)),
+    storagePerSlotDay: Math.max(50, Math.round(p.storagePerSlotDay * f)),
+    pickPackPerOrder: Math.round(((t.pickPack ?? p.pickPackPerOrder) * f) / 10) * 10,
+    extraUnit: t.extraUnit ?? p.extraUnit,
+  }
+  // 会社が大きくなると、来る荷主も大きくなる（第2部）
+  const scale = s.career?.part2 ? 1 + 0.15 * Math.max(0, rank - 2) : 1
+  const nSku = tutorial ? t.skus : Math.round(vary(s, t.skus, 0.2))
+  const color = COLORS[s.customers.length % COLORS.length]
+  const c: Customer = {
+    id,
+    name,
+    industry: t.industry,
+    description: t.description,
+    color,
+    status: 'prospect',
+    prices,
+    monthlyOrders: tutorial ? t.monthlyOrders : Math.round((vary(s, t.monthlyOrders, 0.2) * scale) / 10) * 10,
+    unitsPerOrder: t.unitsPerOrder,
+    skuIds: [],
+    payTerms: t.payTerms,
+    contractMonths: config.customers.contractMonths,
+    offeredT: s.time,
+    expiresT: s.time + config.customers.prospectDays * DAY,
+    startT: null,
+    endT: null,
+    satisfaction: config.customers.satisfaction.start,
+    growth: 1,
+    ordersFromT: null,
+    stats: { shipped: 0, late: 0, misShip: 0, revenue: 0 },
+    monthMisShip: 0,
+    b2b: t.b2b,
+    returnRate: t.returnRate,
+    returnFee: config.part2.returns.fee,
+  }
+  for (let i = 0; i < nSku; i++) {
+    const item = t.itemNames[i % t.itemNames.length]
+    const variant = Math.floor(i / t.itemNames.length) + 1
+    const sku: Sku = {
+      id: `${id}-s${i + 1}`,
+      customerId: id,
+      name: variant > 1 ? `${item} ${variant}` : item,
+      unitsPerCase: t.unitsPerCase,
+      unitsPerSlot: t.unitsPerSlot,
+      value: Math.round(vary(s, t.value, 0.3) / 10) * 10,
+      // 売れ筋は一部に集中する（上位 20% で約 6 割）
+      weight: Math.round(1000 / Math.pow(i + 1, 0.9)) / 1000,
+      color,
+      shelfDays: t.shelfDays,
+    }
+    s.skus[sku.id] = sku
+    c.skuIds.push(sku.id)
+  }
+  s.customers.push(c)
+  return c
+}
+
+export function weeklyDemand(s: GameState, c: Customer, sku: Sku): number {
+  const totalW = c.skuIds.reduce((a, id) => a + s.skus[id].weight, 0)
+  return (c.monthlyOrders * c.growth * c.unitsPerOrder * (sku.weight / totalW) * 12) / 52
+}
+
+export type Quote = {
+  revenue: number
+  breakdown: { label: string; amount: number }[]
+  units: number
+  slots: number
+  hours: number
+  freeSlots: number
+  capacityHours: number
+  usedHours: number
+}
+
+/** 見積：毎月どれくらいの売上・作業・区画になるか */
+export function quote(s: GameState, c: Customer): Quote {
+  const units = Math.round(c.monthlyOrders * c.unitsPerOrder)
+  let slots = 0
+  for (const id of c.skuIds) {
+    const sku = s.skus[id]
+    const avgStock = weeklyDemand(s, c, sku) * 3
+    slots += Math.max(1, Math.ceil(avgStock / sku.unitsPerSlot))
+  }
+  const extra = Math.round(c.monthlyOrders * (c.unitsPerOrder - 1))
+  const breakdown = [
+    { label: '基本料', amount: c.prices.baseFee },
+    { label: `入荷検品（${units.toLocaleString()}個）`, amount: units * c.prices.inboundPerUnit },
+    { label: `保管料（約${slots}区画）`, amount: slots * c.prices.storagePerSlotDay * 30 },
+    { label: `ピッキング・梱包（${c.monthlyOrders.toLocaleString()}件）`, amount: c.monthlyOrders * c.prices.pickPackPerOrder + extra * c.prices.extraUnit },
+  ]
+  const perOrderSec = orderSec(c)
+  const perUnitSec = config.operations.inspectPerUnit + config.operations.putawayPerCase / 24 + 10
+  const hours = Math.round((c.monthlyOrders * perOrderSec + units * perUnitSec) / HOUR)
+  return {
+    revenue: breakdown.reduce((a, b) => a + b.amount, 0),
+    breakdown,
+    units,
+    slots,
+    hours,
+    freeSlots: totalSlots(s) - usedSlots(s),
+    capacityHours: capacityHours(s),
+    usedHours: committedHours(s),
+  }
+}
+
+/** 今の人員で 1 か月に働ける時間（残業なし） */
+export function capacityHours(s: GameState): number {
+  let h = 0
+  for (const w of s.staff) {
+    if (w.firedT !== null) continue
+    if (w.kind === 'parttime') h += 5 * 21
+    else h += 8 * 21 * (w.kind === 'founder' ? 0.85 : 1) // 社長は営業や事務の時間もいる
+  }
+  return Math.round(h)
+}
+
+export function committedHours(s: GameState): number {
+  return s.customers.filter((c) => c.status === 'active').reduce((a, c) => a + quote0(c), 0)
+}
+
+/** 1 件の出荷にかかる作業（秒）の見込み。法人はケースで取るが、行が多く納品書がいる */
+function orderSec(c: Customer): number {
+  const o = config.operations
+  if (c.b2b) {
+    const lines = 5
+    const cases = c.unitsPerOrder / 12
+    return 120 + lines * (o.pickPerLine + 25) + cases * config.part2.b2b.pickPerCase + o.packPerOrder + cases * 20 + config.part2.b2b.paperSec
+  }
+  return 60 + 25 + o.pickPerLine * 1.2 + o.pickPerUnit * c.unitsPerOrder + o.packPerOrder + o.packPerUnit * c.unitsPerOrder + o.shipCheck.visual
+}
+
+function quote0(c: Customer): number {
+  const o = config.operations
+  const units = c.monthlyOrders * c.growth * c.unitsPerOrder
+  return Math.round((c.monthlyOrders * c.growth * orderSec(c) + units * (o.inspectPerUnit + 11)) / HOUR)
+}
+
+export function accept(s: GameState, c: Customer): void {
+  c.status = 'active'
+  c.startT = s.time
+  c.endT = null
+  const today = dayIndex(s.time)
+  const arriveDay = addBusinessDays(today, config.customers.firstInboundDays)
+  const arriveT = arriveDay * DAY + 10 * HOUR
+  const lines = c.skuIds.map((id) => {
+    const sku = s.skus[id]
+    const want = weeklyDemand(s, c, sku) * config.customers.initialStockWeeks
+    const cases = Math.max(1, Math.ceil(want / sku.unitsPerCase))
+    return { skuId: id, cases, declared: cases * sku.unitsPerCase, actual: cases * sku.unitsPerCase }
+  })
+  addInbound(s, c, lines, arriveT, true)
+  c.ordersFromT = addBusinessDays(arriveDay, config.customers.ordersAfterInboundDays) * DAY
+  notify(s, `${c.name} と契約しました。${toDate(arriveT).m}月${toDate(arriveT).d}日 10時に最初の入荷が届きます`, 'good')
+}
+
+export function addInbound(s: GameState, c: Customer, lines: Inbound['lines'], arriveT: number, initial = false): Inbound {
+  for (const l of lines) {
+    if (rng.chance(s, config.errors.supplierShortPerLine)) l.actual = Math.max(0, l.declared - rng.int(s, 1, 3))
+    l.exp = inboundExp(s, l.skuId, arriveT)
+  }
+  const ib: Inbound = { id: `ib${s.idSeq++}`, customerId: c.id, lines, arriveT, status: 'scheduled', initial }
+  s.inbounds.push(ib)
+  schedule(s, arriveT, 'inboundArrive', { id: ib.id })
+  return ib
+}
+
+/** 顧客が見ている在庫（＝倉庫の帳簿）が減ったら補充を送ってくる */
+export function replenish(s: GameState, c: Customer, mult = 1): void {
+  const bookBySku: Record<string, number> = {}
+  for (const sl of Object.values(s.slots)) if (sl.bookSkuId) bookBySku[sl.bookSkuId] = (bookBySku[sl.bookSkuId] ?? 0) + sl.book
+  for (const lot of s.staging) bookBySku[lot.skuId] = (bookBySku[lot.skuId] ?? 0) + (lot.book ?? lot.actual)
+  for (const ib of s.inbounds)
+    if (ib.status === 'scheduled' || ib.status === 'arrived') for (const l of ib.lines) bookBySku[l.skuId] = (bookBySku[l.skuId] ?? 0) + l.declared
+  // 欠品で止まっている注文の数も「足りない分」に入れる
+  const owed: Record<string, number> = {}
+  for (const o of s.orders) if (o.status === 'backorder') for (const l of o.lines) owed[l.skuId] = (owed[l.skuId] ?? 0) + l.qty
+  const lines: Inbound['lines'] = []
+  for (const id of c.skuIds) {
+    const sku = s.skus[id]
+    const wk = weeklyDemand(s, c, sku)
+    const have = (bookBySku[id] ?? 0) - (owed[id] ?? 0)
+    if (have < Math.max(wk * config.customers.reorderBelowWeeks * mult, 3)) {
+      const cases = Math.max(1, Math.ceil((wk * config.customers.reorderToWeeks * mult - have) / sku.unitsPerCase))
+      lines.push({ skuId: id, cases, declared: cases * sku.unitsPerCase, actual: cases * sku.unitsPerCase })
+    }
+  }
+  if (lines.length === 0) return
+  const day = addBusinessDays(dayIndex(s.time), config.customers.inboundLeadDays)
+  addInbound(s, c, lines, nextBusinessDay(day) * DAY + 10 * HOUR + rng.int(s, 0, 7200))
+}
+
+export function changeSatisfaction(c: Customer, delta: number): void {
+  c.satisfaction = Math.max(0, Math.min(100, c.satisfaction + delta))
+}
+
+export function reputation(s: GameState): number {
+  const act = s.customers.filter((c) => c.status === 'active' || c.status === 'ended')
+  const fame = s.career?.fame ?? 0
+  if (act.length === 0) return 70 + fame
+  return act.reduce((a, c) => a + c.satisfaction, 0) / act.length + fame
+}

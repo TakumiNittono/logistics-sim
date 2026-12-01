@@ -1,0 +1,563 @@
+/** 状態はすべてただのデータ（JSON にそのまま保存できる）。ADR-0003 */
+
+export type Vec2 = { x: number; z: number }
+
+export type AccountId =
+  | 'cash' | 'unbilledAR' | 'ar' | 'deposit' | 'equipment' | 'software' | 'accumDep'
+  | 'loan' | 'officerLoan' | 'taxPayable'
+  | 'capital'
+  | 'revBase' | 'revInbound' | 'revStorage' | 'revPickPack' | 'revReturn'
+  | 'expOpening' | 'expRent' | 'expOfficerPay' | 'expSalary' | 'expSocial' | 'expRecruit'
+  | 'expUtilities' | 'expSystem' | 'expInsurance' | 'expSupplies' | 'expDepreciation'
+  | 'expInterest' | 'expGuarantee' | 'expFactoring' | 'expMisship' | 'expCompensation' | 'expTax'
+
+export type CfCategory = 'operating' | 'investing' | 'financing'
+
+export type JournalLine = { account: AccountId; debit: number; credit: number }
+
+export type JournalEntry = {
+  id: number
+  t: number
+  memo: string
+  lines: JournalLine[]
+  cf?: CfCategory
+  /** 学習用：どの出来事から生まれた仕訳か */
+  tag?: string
+}
+
+export type EventKind =
+  | 'dayStart' | 'shiftStart' | 'partStart' | 'lunchStart' | 'lunchEnd' | 'partEnd' | 'cutoff'
+  | 'pickupArrive' | 'pickup' | 'shiftEnd' | 'overtimeEnd' | 'dayClose' | 'payday' | 'monthEnd'
+  | 'orderArrive' | 'inboundArrive' | 'inboundUnloaded' | 'truckLeave'
+  | 'step' | 'salesReturn' | 'invoiceDue' | 'complaint' | 'hireArrive' | 'wmsReady'
+  | 'taxDue' | 'inquiry' | 'returnArrive'
+
+export type GameEvent = { t: number; seq: number; kind: EventKind; data?: Record<string, number | string> }
+
+export type Phase = 'setup' | 'running' | 'shortage' | 'bankrupt'
+
+export type Spot = { id: string; pos: Vec2; used: boolean }
+
+export type Layout = {
+  width: number
+  depth: number
+  mainAisleZ: number
+  rackSpots: Spot[]
+  tableSpots: Spot[]
+  dock: Vec2
+  inspect: Vec2
+  office: Vec2
+  outbound: Vec2
+  entrance: Vec2
+  dockDoorX: number
+  outDoorX: number
+}
+
+export type Slot = {
+  id: string
+  rackId: string
+  level: number
+  bay: number
+  /** 人が立って取り出す位置 */
+  access: Vec2
+  skuId: string | null
+  /** 実際に置いてある数 */
+  actual: number
+  /** 入っている物のうち、いちばん古い物の期限（日の番号）。期限のない商品は null */
+  exp?: number | null
+  /** いちばん古い物の個数（奥の層）。残り（actual − expQty）は手前の新しい層で、期限は exp2 */
+  expQty?: number
+  exp2?: number | null
+  /** 在庫表（帳簿）上の数 */
+  book: number
+  /** 帳簿上でどの商品の区画と思われているか（ラベル前は場所を覚えていないこともある） */
+  bookSkuId: string | null
+  /** 棚入れ中で、これから届く予定の数（2人が同じ区画を取り合わないため） */
+  incoming: number
+  /** ピッキング予定で、これから取り出す数 */
+  outgoing: number
+}
+
+export type Rack = { id: string; spotId: string; pos: Vec2; code: string; slotIds: string[] }
+
+export type Table = { id: string; spotId: string; pos: Vec2; busyBy: string | null }
+
+export type Sku = {
+  id: string
+  customerId: string
+  name: string
+  unitsPerCase: number
+  unitsPerSlot: number
+  /** 1個あたりの原価（弁償の時に使う）。顧客の資産なので自社の BS には載らない */
+  value: number
+  /** 賞味期限（作ってから何日）。食品・化粧品だけ（docs/07 §2） */
+  shelfDays?: number
+  /** 出荷の出やすさ（重み） */
+  weight: number
+  color: string
+}
+
+export type CustomerStatus = 'prospect' | 'active' | 'ended' | 'declined' | 'expired'
+
+export type PriceList = {
+  baseFee: number
+  inboundPerUnit: number
+  storagePerSlotDay: number
+  pickPackPerOrder: number
+  extraUnit: number
+}
+
+export type Customer = {
+  id: string
+  name: string
+  industry: string
+  description: string
+  color: string
+  status: CustomerStatus
+  prices: PriceList
+  /** 月の出荷件数（見込み） */
+  monthlyOrders: number
+  unitsPerOrder: number
+  skuIds: string[]
+  /** 支払条件：締めた月から何か月後の何日（0 は月末） */
+  payTerms: { monthsAfter: number; day: number; label: string }
+  contractMonths: number
+  offeredT: number
+  expiresT: number
+  startT: number | null
+  endT: number | null
+  satisfaction: number
+  /** 出荷量の倍率（満足度で増える） */
+  growth: number
+  /** 注文の受付を始めた時刻（最初の入荷の後） */
+  ordersFromT: number | null
+  stats: { shipped: number; late: number; misShip: number; revenue: number }
+  monthMisShip: number
+  /** 法人向け（店舗や卸へケースで納品する）。docs/07 §4 */
+  b2b?: boolean
+  /** 出荷した物が返品される割合 */
+  returnRate?: number
+  /** 返品処理の単価（1個） */
+  returnFee?: number
+}
+
+export type InboundLine = { skuId: string; cases: number; declared: number; actual: number; exp?: number }
+
+export type Inbound = {
+  id: string
+  customerId: string
+  lines: InboundLine[]
+  arriveT: number
+  status: 'scheduled' | 'arrived' | 'unloaded' | 'done'
+  initial: boolean
+}
+
+/** 入荷場に置かれた箱の山（1行＝1 SKU） */
+export type StageLot = {
+  id: string
+  inboundId: string
+  customerId: string
+  skuId: string
+  cases: number
+  /** 実際の個数（まだ棚に運んでいない分） */
+  actual: number
+  /** 検品で数えた個数（帳簿。検品前は null）のうち、まだ棚に運んでいない分 */
+  book: number | null
+  state: 'unchecked' | 'checking' | 'checked' | 'moving'
+  /** 入荷場での置き場の番号（見た目用） */
+  cell: number
+  /** 期限（日の番号） */
+  exp?: number
+  /** 返品で戻ってきた物 */
+  ret?: boolean
+  /** 入荷場に置かれた時刻 */
+  t?: number
+}
+
+export type OrderLine = { skuId: string; qty: number }
+export type PickedLine = { skuId: string; qty: number; slotId: string; exp?: number | null }
+
+export type OrderStatus = 'waiting' | 'picking' | 'packed' | 'shipped' | 'backorder'
+
+export type Order = {
+  id: string
+  customerId: string
+  lines: OrderLine[]
+  receivedT: number
+  /** この注文を乗せるべき集荷の日（日の番号） */
+  dueDay: number
+  status: OrderStatus
+  picked: PickedLine[]
+  /** 取り間違いが混ざったまま */
+  wrong: boolean
+  reship: boolean
+  shippedT: number | null
+  /** 法人向けの注文（ケース単位・納品書・納品期限） */
+  b2b?: boolean
+  /** 欠品として数えた */
+  bo?: boolean
+}
+
+export type Parcel = { id: string; orderId: string; cell: number }
+
+export type TaskType = 'inspect' | 'putaway' | 'pickpack' | 'stocktake' | 'labels' | 'master' | 'cycle' | 'relocate'
+
+export type Task = {
+  id: string
+  type: TaskType
+  status: 'open' | 'active'
+  assignee: string | null
+  createdT: number
+  lotId?: string
+  orderIds?: string[]
+  rackId?: string
+  tableId?: string
+  /** 優先度（小さいほど先） */
+  priority: number
+  /** マスタ登録（あとから契約した荷主の分） */
+  customerId?: string
+  /** 移動（AI 配置）の行き先 */
+  toSlotId?: string
+  fromSlotId?: string
+}
+
+export type StepKind =
+  | 'walk' | 'search' | 'inspect' | 'take' | 'put' | 'pick' | 'pack' | 'drop' | 'count' | 'label' | 'wait' | 'putback' | 'rest' | 'claim' | 'master' | 'relocate'
+
+export type Step = {
+  kind: StepKind
+  /** walk の行き先 */
+  path?: Vec2[]
+  dur: number
+  label: string
+  /** 効果の引数 */
+  slotId?: string
+  qty?: number
+  orderId?: string
+  skuId?: string
+  cases?: number
+  /** 帳簿に記録する数（実際の数 qty と違うことがある） */
+  bookQty?: number
+  /** 期限（棚に入れる物の） */
+  exp?: number
+}
+
+export type WorkerKind = 'founder' | 'fulltime' | 'parttime'
+
+export type Move = { path: Vec2[]; t0: number; t1: number }
+
+export type Worker = {
+  id: string
+  name: string
+  kind: WorkerKind
+  color: string
+  hiredT: number
+  activeFromT: number
+  pos: Vec2
+  move: Move | null
+  taskId: string | null
+  steps: Step[]
+  stepIndex: number
+  stepEndT: number
+  /** 今していること（表示用） */
+  doing: string
+  state: 'off' | 'idle' | 'busy' | 'lunch' | 'sales' | 'away'
+  carrying: number
+  skill: number
+  hoursThisMonth: number
+  overtimeThisMonth: number
+  /** 今日の勤務の開始時刻（勤務時間の集計用） */
+  clockInT: number | null
+  leaving: boolean
+  totalHours: number
+  firedT: number | null
+  /** ハンディ端末を持って作業中か */
+  scanner: boolean
+  /** ロボット（AMR）が付いて運んでくれている */
+  amr?: boolean
+  /** 派遣（期間限定）：この時刻を過ぎたら来なくなる。時給は高め */
+  tempUntilT?: number
+  pendingSales: boolean
+}
+
+export type Truck = {
+  id: string
+  kind: 'inbound' | 'carrier'
+  inboundId?: string
+  arriveT: number
+  leaveT: number
+  /** 道路から入ってくる時間 */
+  driveSec: number
+}
+
+export type WorkRecord = {
+  id: string
+  customerId: string
+  day: number
+  kind: 'base' | 'inbound' | 'storage' | 'pickpack' | 'returns'
+  qty: number
+  amount: number
+  posted: boolean
+  invoiceId: string | null
+}
+
+export type Invoice = {
+  id: string
+  customerId: string
+  /** 何年何月分（'2027-04'） */
+  month: string
+  amount: number
+  issuedT: number
+  dueT: number
+  paidT: number | null
+  /** ファクタリングで売った（入金は買い取った会社へ行く） */
+  factored?: boolean
+}
+
+export type Loan = {
+  id: string
+  name: string
+  principal: number
+  balance: number
+  annualRate: number
+  monthlyPrincipal: number
+  startT: number
+  kind?: LoanKind
+  /** 保証料（年率。残高にかかる費用） */
+  feeRate?: number
+}
+
+export type FixedAsset = {
+  id: string
+  name: string
+  account: 'equipment' | 'software'
+  cost: number
+  lifeMonths: number
+  acquiredT: number
+  depreciated: number
+}
+
+export type Kpi = {
+  ordersShipped: number
+  onTime: number
+  late: number
+  misShip: number
+  caughtAtCheck: number
+  shortageFound: number
+  stocktakeDiff: number
+  backorders: number
+  workSec: Record<'walk' | 'search' | 'pick' | 'pack' | 'inspect' | 'putaway' | 'other', number>
+  laborHours: number
+  overtimeHours: number
+  unitsShipped: number
+  unitsInspected: number
+  /** 第2部（docs/07）：返品・期限・法人・AI。古いセーブの月にはないので任意 */
+  returns?: number
+  returnsDone?: number
+  returnsLost?: number
+  expired?: number
+  expiryComplaints?: number
+  b2bOrders?: number
+  b2bRejected?: number
+  aiMiss?: number
+  peakLate?: number
+}
+
+export type WmsModuleId =
+  | 'core' | 'inboundScan' | 'pickScan' | 'shipScan' | 'pickRoute' | 'slotting' | 'cycleCount' | 'shipLabel' | 'billing'
+  | 'returns' | 'lot' | 'b2b'
+  | 'aiForecast' | 'aiSlotting' | 'amr' | 'autoPack'
+
+/** 1 機能の、その月の効果（作業時間は秒、ミスは「防いだ見込み」の件数） */
+export type WmsEffect = { sec: number; errors: number }
+
+export type MonthStat = {
+  month: string
+  kpi: Kpi
+  wms: boolean
+  labels: boolean
+  /** その月に使っていた機能と効果・月額（docs/06） */
+  wmsEffect?: Partial<Record<WmsModuleId, WmsEffect>>
+  wmsFee?: number
+  billingLeak?: number
+  /** 月末の在庫精度（0〜1）と売上 */
+  accuracy?: number
+  revenue?: number
+  profit?: number
+}
+
+export type WmsState = {
+  /** 契約中の機能と、使い始めた時刻 */
+  modules: Partial<Record<WmsModuleId, number>>
+  /** 導入の準備：マスタ登録・ベンダーの設定が終わったか */
+  masterDone: boolean
+  setupDone: boolean
+  /** その月の効果（月末に MonthStat へ移す） */
+  effect: Partial<Record<WmsModuleId, WmsEffect>>
+  /** 次に循環棚卸するラックの番号 */
+  cycleIdx: number
+  /** その月の請求漏れ（円） */
+  billingLeak: number
+  /** マスタ登録がまだの顧客（WMS 稼働後に契約した顧客の商品） */
+  masterPending?: string[]
+}
+
+export type LoanKind = 'start' | 'bank' | 'guarantee' | 'business' | 'emergency'
+
+export type Funding = {
+  /** 信用（0〜100） */
+  credit: number
+  /** リスケ（返済猶予）が終わる時刻 */
+  reschedUntilT: number | null
+  reschedUsed: number
+  /** 社長の個人の貯金（会社に貸せる残り） */
+  founderSavings: number
+}
+
+export type FundKind = 'bank' | 'guarantee' | 'founder' | 'factoring' | 'reschedule' | 'business'
+
+export type Notification = { id: number; t: number; text: string; level: 'info' | 'good' | 'warn' | 'bad' }
+
+export type Objective = { id: string; text: string; done: boolean }
+
+export type Progress = {
+  stage: number
+  objectives: Objective[]
+  cardsSeen: string[]
+  cardQueue: string[]
+  cleared: boolean
+  clearedT: number | null
+  wmsSinceT: number | null
+  incidents: number
+  /** ステージが上がった時刻 */
+  stageT: number[]
+  flags: Record<string, boolean>
+}
+
+/** 第2部：会社のランクと、毎月の挑戦（docs/07 §6） */
+export type Challenge = {
+  id: string
+  kind: string
+  text: string
+  target: number
+  /** 何年何月の挑戦か */
+  month: string
+  state: 'open' | 'done' | 'failed'
+  reward: string
+}
+
+export type Career = {
+  rank: number
+  /** ランクが上がった時刻 */
+  rankT: number[]
+  challenges: Challenge[]
+  achieved: number
+  failed: number
+  /** 評判のボーナス（挑戦の達成で増える。営業・問い合わせに効く） */
+  fame: number
+  /** 第2部（新しい困りごと）が始まった */
+  part2: boolean
+  /** AI 時代が来た */
+  aiEra: boolean
+}
+
+export type Settings = {
+  autoSkip: boolean
+  pauseOnCard: boolean
+  overtime: boolean
+  autoReorderBoxes: boolean
+}
+
+export type Command =
+  | { type: 'start'; capital: number; loan: number; warehouseId: string; companyName: string }
+  | { type: 'placeRack'; spotId: string }
+  | { type: 'placeTable'; spotId: string }
+  | { type: 'buyCart' }
+  | { type: 'buyOffice' }
+  | { type: 'placeRecommended' }
+  | { type: 'buyBoxes'; packs: number }
+  | { type: 'expand' }
+  | { type: 'goSales' }
+  | { type: 'acceptCustomer'; customerId: string }
+  | { type: 'declineCustomer'; customerId: string }
+  | { type: 'hire'; kind: 'fulltime' | 'parttime' }
+  | { type: 'fire'; workerId: string }
+  | { type: 'buyLabels' }
+  | { type: 'buyWms'; handhelds: number }
+  | { type: 'wmsSubscribe'; module: WmsModuleId; handhelds?: number }
+  | { type: 'wmsUnsubscribe'; module: WmsModuleId }
+  | { type: 'buyHandhelds'; n: number }
+  | { type: 'fund'; kind: FundKind; amount: number }
+  | { type: 'repayFounder'; amount: number }
+  | { type: 'stocktake' }
+  | { type: 'emergencyLoan' }
+  | { type: 'declareBankruptcy' }
+  | { type: 'setting'; key: keyof Settings; value: boolean }
+  | { type: 'ackCard' }
+  | { type: 'hireTemp'; days: number }
+
+export type GameState = {
+  version: number
+  seed: number
+  rng: number
+  time: number
+  seq: number
+  idSeq: number
+  queue: GameEvent[]
+  phase: Phase
+  company: {
+    name: string
+    warehouseId: string
+    expansions: number
+    office: boolean
+    carts: number
+    boxes: number
+    labels: boolean
+    labelsDone: boolean
+    wms: 'none' | 'installing' | 'stocktake' | 'active'
+    handhelds: number
+    salesCount: number
+    shortageCount: number
+    emergencyUsed: boolean
+  }
+  layout: Layout
+  racks: Rack[]
+  slots: Record<string, Slot>
+  tables: Table[]
+  customers: Customer[]
+  skus: Record<string, Sku>
+  inbounds: Inbound[]
+  staging: StageLot[]
+  orders: Order[]
+  parcels: Parcel[]
+  tasks: Task[]
+  staff: Worker[]
+  trucks: Truck[]
+  ledger: JournalEntry[]
+  workRecords: WorkRecord[]
+  invoices: Invoice[]
+  loans: Loan[]
+  assets: FixedAsset[]
+  kpi: Kpi
+  months: MonthStat[]
+  progress: Progress
+  settings: Settings
+  notifications: Notification[]
+  commandLog: { t: number; cmd: Command }[]
+  fiscal: { startT: number; year: number }
+  stocktake: { active: boolean; diffs: Record<string, number>; startedT: number } | null
+  wms: WmsState
+  funding: Funding
+  career: Career
+  /** 1日1回だけ出す警告など */
+  daily: Record<string, number>
+  /** 数の保存を確かめるための累計（入った数・出た数・引き取られた数） */
+  counters: {
+    unitsIn: Record<string, number>; unitsOut: Record<string, number>; unitsRemoved: Record<string, number>; shippedOrders: number
+    /** 消した古い作業実績の合計（売上の確かめ用） */
+    archivedRevenue?: number
+    archivedPickpack?: number
+    /** 請求漏れで記録されなかった出荷作業の件数 */
+    leakedPickpack?: number
+  }
+}

@@ -1,0 +1,397 @@
+/**
+ * シミュレーションの入口。
+ *  createGame(seed)        … 新しいゲーム（会社設立の前）
+ *  dispatch(state, command) … プレイヤーの操作（UI からはこれだけを呼ぶ）
+ *  advanceTo(state, T)      … 時刻 T まで出来事を順に処理する（ADR-0002）
+ */
+import { config, DAY, HOUR } from './config'
+import { dayIndex, secOfDay } from './calendar'
+import { accept } from './customers'
+import { addLoan, checkShortage, payday, payTax } from './finance'
+import { dayClose, dayStart, emptyKpi, inboundArrive, inboundUnloaded, monthEnd, orderArrive, pickupArrive, scheduleDay } from './flow'
+import { receivePayment } from './billing'
+import { cash, post } from './ledger'
+import { card, notify } from './notify'
+import { checkProgress, refreshObjectives } from './progress'
+import { peek, pop } from './queue'
+import { buyHandhelds, buyWmsPackage, startLabels, startStocktake } from './stocktake'
+import { emptyWms, MOD, needMaster, onSetupDone, subscribe, subscribed, unlocked, unsubscribe, W } from './wms'
+import { autoFund, emptyFunding, fund, repayFounder } from './funding'
+import { emptyCareer, maxExpansions, maxStaff } from './career'
+import { hireTemp, returnArrive } from './part2'
+import { clockIn, fire, founder, hire, inquiry, leaveAll, lunchEnd, newWorker, salesReturn, shiftEnd, startSales } from './staff'
+import type { Command, GameEvent, GameState } from './types'
+import { buildLayout, makeRack, rebuildLayout } from './warehouse'
+import { buyBoxes, complaint, dispatchWork, onStep, pickup } from './work'
+
+export const SAVE_VERSION = 3
+
+export function createGame(seed: number): GameState {
+  const s: GameState = {
+    version: SAVE_VERSION,
+    seed,
+    rng: seed | 0,
+    time: 8 * HOUR,
+    seq: 0,
+    idSeq: 1,
+    queue: [],
+    phase: 'setup',
+    company: {
+      name: '', warehouseId: 'small', expansions: 0, office: false, carts: 0, boxes: config.start.packingBoxesStart,
+      labels: false, labelsDone: false, wms: 'none', handhelds: 0, salesCount: 0, shortageCount: 0, emergencyUsed: false,
+    },
+    layout: buildLayout(config.warehouses[0].width),
+    racks: [],
+    slots: {},
+    tables: [],
+    customers: [],
+    skus: {},
+    inbounds: [],
+    staging: [],
+    orders: [],
+    parcels: [],
+    tasks: [],
+    staff: [],
+    trucks: [],
+    ledger: [],
+    workRecords: [],
+    invoices: [],
+    loans: [],
+    assets: [],
+    kpi: emptyKpi(),
+    months: [],
+    progress: { stage: 0, objectives: [], cardsSeen: [], cardQueue: [], cleared: false, clearedT: null, wmsSinceT: null, incidents: 0, flags: {}, stageT: [0] },
+    settings: { autoSkip: true, pauseOnCard: true, overtime: true, autoReorderBoxes: true },
+    notifications: [],
+    commandLog: [],
+    fiscal: { startT: 0, year: 1 },
+    stocktake: null,
+    daily: {},
+    counters: { unitsIn: {}, unitsOut: {}, unitsRemoved: {}, shippedOrders: 0 },
+    wms: emptyWms(),
+    funding: emptyFunding(),
+    career: emptyCareer(),
+  }
+  return s
+}
+
+// ───────────── 時間を進める ─────────────
+
+function handle(s: GameState, e: GameEvent): void {
+  const d = e.data ?? {}
+  switch (e.kind) {
+    case 'dayStart': return dayStart(s)
+    case 'shiftStart': return clockIn(s, ['founder', 'fulltime'])
+    case 'partStart': return clockIn(s, ['parttime'])
+    case 'lunchStart': return dispatchWork(s)
+    case 'lunchEnd': return lunchEnd(s)
+    case 'partEnd': return leaveAll(s, ['parttime'])
+    case 'cutoff': return
+    case 'pickupArrive': return pickupArrive(s)
+    case 'pickup': return pickup(s)
+    case 'shiftEnd': return shiftEnd(s)
+    case 'overtimeEnd': return leaveAll(s, ['founder', 'fulltime'])
+    case 'dayClose': return dayClose(s)
+    case 'payday': return payday(s)
+    case 'monthEnd': return monthEnd(s)
+    case 'orderArrive': return orderArrive(s, String(d.c))
+    case 'inboundArrive': return inboundArrive(s, String(d.id))
+    case 'inboundUnloaded': return inboundUnloaded(s, String(d.id))
+    case 'truckLeave': return
+    case 'step': return onStep(s, d)
+    case 'salesReturn': return salesReturn(s, String(d.w))
+    case 'invoiceDue': return receivePayment(s, String(d.id))
+    case 'complaint': return complaint(s, String(d.id))
+    case 'hireArrive': return
+    case 'wmsReady': return onSetupDone(s)
+    case 'taxDue': return payTax(s, Number(d.amount), Number(d.year))
+    case 'inquiry': return inquiry(s)
+    case 'returnArrive': return returnArrive(s, String(d.c), String(d.lines))
+  }
+}
+
+/**
+ * 時刻 T まで進める。止まった場合（資金ショートなど）はそこで返す。
+ * maxEvents を超えたら途中で返す（画面が固まらないように）。戻り値は処理した出来事の数。
+ */
+export function advanceTo(s: GameState, T: number, maxEvents = Infinity): number {
+  let n = 0
+  if (s.phase !== 'running') return 0
+  for (;;) {
+    const e = peek(s)
+    if (!e || e.t > T) break
+    if (n >= maxEvents) return n
+    pop(s)
+    s.time = Math.max(s.time, e.t)
+    handle(s, e)
+    n++
+    checkShortage(s)
+    if (s.phase !== 'running') return n
+  }
+  s.time = Math.max(s.time, T)
+  return n
+}
+
+export function nextEventT(s: GameState): number {
+  return peek(s)?.t ?? s.time + DAY
+}
+
+/** 誰も出勤していない（夜・休日・出勤前） */
+export function nobodyOnShift(s: GameState): boolean {
+  return s.staff.every((w) => w.state === 'off' || w.state === 'sales')
+}
+
+/** 誰も動いていない（自動早送りしてよい） */
+export function isQuiet(s: GameState): boolean {
+  for (const w of s.staff) {
+    if (w.state === 'busy' || w.state === 'away') return false
+    if (w.move && w.move.t1 > s.time) return false
+  }
+  for (const t of s.trucks) if (s.time >= t.arriveT && s.time <= t.leaveT + t.driveSec) return false
+  return true
+}
+
+// ───────────── 操作 ─────────────
+
+export type Result = { ok: boolean; msg?: string }
+
+const ok: Result = { ok: true }
+const ng = (msg: string): Result => ({ ok: false, msg })
+
+function canPay(s: GameState, amount: number): boolean {
+  return cash(s) >= amount
+}
+
+function buyAsset(s: GameState, name: string, price: number, lifeMonths: number): void {
+  post(s, `${name}を購入`, [['equipment', price, 0], ['cash', 0, price]], { cf: 'investing', tag: '設備投資' })
+  s.assets.push({ id: `a${s.idSeq++}`, name, account: 'equipment', cost: price, lifeMonths, acquiredT: s.time, depreciated: 0 })
+  card(s, 'assets')
+}
+
+export function dispatch(s: GameState, cmd: Command): Result {
+  if (s.phase === 'bankrupt') return ng('会社は倒産しました')
+  if (cmd.type !== 'start' && s.phase === 'setup') return ng('先に会社を設立してください')
+  const r = apply(s, cmd)
+  if (r.ok) {
+    s.commandLog.push({ t: s.time, cmd })
+    if (s.phase === 'running') {
+      checkShortage(s)
+      refreshObjectives(s)
+    }
+  }
+  return r
+}
+
+function apply(s: GameState, cmd: Command): Result {
+  const E = config.equipment
+  switch (cmd.type) {
+    case 'start': {
+      if (s.phase !== 'setup') return ng('もう設立しています')
+      const wh = config.warehouses.find((w) => w.id === cmd.warehouseId)
+      if (!wh) return ng('倉庫が見つかりません')
+      const st = config.start
+      if (cmd.capital < st.capital.min || cmd.capital > st.capital.max) return ng('資本金の範囲外です')
+      if (cmd.loan < st.loan.min || cmd.loan > st.loan.max) return ng('借入の範囲外です')
+      if (cmd.capital + cmd.loan < wh.deposit + st.openingCost + 650_000) return ng('資金が足りません（敷金・開業費・最低限の設備）')
+      s.company.name = cmd.companyName.trim() || '架空ロジスティクス株式会社'
+      s.company.warehouseId = wh.id
+      s.layout = buildLayout(wh.width)
+      s.phase = 'running'
+      s.fiscal = { startT: s.time, year: 1 }
+      post(s, '資本金の払い込み', [['cash', cmd.capital, 0], ['capital', 0, cmd.capital]], { cf: 'financing', tag: '資本金' })
+      if (cmd.loan > 0) addLoan(s, '銀行借入', cmd.loan, st.loan.annualRate, st.loan.months)
+      post(s, `${wh.name}の敷金・保証金`, [['deposit', wh.deposit, 0], ['cash', 0, wh.deposit]], { cf: 'investing', tag: '敷金' })
+      post(s, '開業費用（登記・備品・挨拶回りなど）', [['expOpening', st.openingCost, 0], ['cash', 0, st.openingCost]], { tag: '開業費' })
+      s.staff.push(newWorker(s, 'founder', '社長（あなた）', 0))
+      scheduleDay(s, dayIndex(s.time), s.time)
+      notify(s, `${s.company.name} を設立しました。${wh.name}を借りました`, 'good')
+      card(s, 'capital')
+      card(s, 'deposit')
+      refreshObjectives(s)
+      return ok
+    }
+    case 'placeRack': {
+      const spot = s.layout.rackSpots.find((x) => x.id === cmd.spotId)
+      if (!spot || spot.used) return ng('そこには置けません')
+      if (!canPay(s, E.rack.price)) return ng('現金が足りません')
+      buyAsset(s, E.rack.name, E.rack.price, E.rack.lifeMonths)
+      spot.used = true
+      s.racks.push(makeRack(s, spot))
+      if (s.company.labelsDone) s.tasks.push({ id: `t${s.idSeq++}`, type: 'labels', status: 'open', assignee: null, createdT: s.time, rackId: s.racks[s.racks.length - 1].id, priority: 5 })
+      dispatchWork(s)
+      return ok
+    }
+    case 'placeTable': {
+      const spot = s.layout.tableSpots.find((x) => x.id === cmd.spotId)
+      if (!spot || spot.used) return ng('そこには置けません')
+      if (!canPay(s, E.table.price)) return ng('現金が足りません')
+      buyAsset(s, E.table.name, E.table.price, E.table.lifeMonths)
+      spot.used = true
+      s.tables.push({ id: `table-${spot.id}`, spotId: spot.id, pos: { ...spot.pos }, busyBy: null })
+      dispatchWork(s)
+      return ok
+    }
+    case 'buyCart': {
+      if (!canPay(s, E.cart.price)) return ng('現金が足りません')
+      buyAsset(s, E.cart.name, E.cart.price, E.cart.lifeMonths)
+      s.company.carts += E.cart.carts
+      return ok
+    }
+    case 'buyOffice': {
+      if (s.company.office) return ng('事務所はもうあります')
+      if (!canPay(s, E.office.price)) return ng('現金が足りません')
+      buyAsset(s, E.office.name, E.office.price, E.office.lifeMonths)
+      s.company.office = true
+      return ok
+    }
+    case 'placeRecommended': {
+      const need = 2 * E.rack.price + E.table.price + (s.company.carts ? 0 : E.cart.price) + (s.company.office ? 0 : E.office.price)
+      if (!canPay(s, need)) return ng('現金が足りません')
+      for (const sp of s.layout.rackSpots.filter((x) => !x.used).slice(0, Math.max(0, 2 - s.racks.length))) apply(s, { type: 'placeRack', spotId: sp.id })
+      if (s.tables.length === 0) apply(s, { type: 'placeTable', spotId: s.layout.tableSpots[0].id })
+      if (s.company.carts === 0) apply(s, { type: 'buyCart' })
+      if (!s.company.office) apply(s, { type: 'buyOffice' })
+      if (s.company.boxes === 0) buyBoxes(s, 1)
+      return ok
+    }
+    case 'buyBoxes': {
+      if (cmd.packs < 1 || !canPay(s, E.boxes.price * cmd.packs)) return ng('現金が足りません')
+      buyBoxes(s, cmd.packs)
+      dispatchWork(s)
+      return ok
+    }
+    case 'expand': {
+      const x = config.expansion
+      if (s.company.expansions >= maxExpansions(s)) return ng(`今の会社のランクでは、これ以上は借りられません（${maxExpansions(s)}区画まで）`)
+      if (!canPay(s, x.deposit)) return ng('現金が足りません')
+      post(s, '隣の区画の敷金・保証金', [['deposit', x.deposit, 0], ['cash', 0, x.deposit]], { cf: 'investing', tag: '敷金' })
+      s.company.expansions++
+      s.layout = rebuildLayout(s.layout, s.layout.width + x.width)
+      notify(s, `隣の区画を借り増ししました（家賃 +${x.rent.toLocaleString()}円/月）`, 'good')
+      return ok
+    }
+    case 'goSales': {
+      const f = founder(s)
+      if (f.state === 'sales' || f.pendingSales) return ng('もう営業に出ています')
+      if (f.state === 'off' || f.leaving || secOfDay(s.time) >= 17 * HOUR) return ng('営業は平日の勤務時間（9〜17時）にだけ出られます')
+      if (f.state === 'idle') startSales(s, f)
+      else {
+        f.pendingSales = true
+        notify(s, '今の作業が終わったら営業に出ます', 'info')
+      }
+      return ok
+    }
+    case 'acceptCustomer': {
+      const c = s.customers.find((x) => x.id === cmd.customerId)
+      if (!c || c.status !== 'prospect') return ng('この見積はもう選べません')
+      if (s.racks.length === 0 || s.tables.length === 0 || !s.company.office) return ng('契約の前に、ラック・梱包台・事務所をそろえましょう')
+      accept(s, c)
+      if (s.wms.masterDone) needMaster(s, c.id)
+      card(s, 'customerGoods')
+      checkProgress(s)
+      return ok
+    }
+    case 'declineCustomer': {
+      const c = s.customers.find((x) => x.id === cmd.customerId)
+      if (!c || c.status !== 'prospect') return ng('この見積はもう選べません')
+      c.status = 'declined'
+      return ok
+    }
+    case 'hire': {
+      const cost = cmd.kind === 'fulltime' ? config.staff.fulltime.hireCost : config.staff.parttime.hireCost
+      if (!s.company.office) return ng('先に事務所を整えましょう')
+      if (!canPay(s, cost)) return ng('現金が足りません')
+      if (s.staff.filter((w) => w.firedT === null).length >= maxStaff(s)) return ng(`今の会社のランクでは、${maxStaff(s)}人までです`)
+      hire(s, cmd.kind)
+      checkProgress(s)
+      return ok
+    }
+    case 'fire': {
+      const w = s.staff.find((x) => x.id === cmd.workerId)
+      if (!w || w.kind === 'founder') return ng('この人は退職できません')
+      fire(s, w)
+      return ok
+    }
+    case 'buyLabels': {
+      if (s.company.labels) return ng('もう導入しています')
+      if (!canPay(s, E.labels.price)) return ng('現金が足りません')
+      startLabels(s)
+      return ok
+    }
+    case 'buyWms': {
+      // おすすめセット（土台＋入荷検品＋ピッキング照合＋出荷検品＋ピッキング最適化＋ロケーション最適化）
+      if (subscribed(s, 'core')) return ng('もう導入しています')
+      if (s.progress.stage < 3) return ng('WMS は、倉庫が複雑になってから（Stage 3 から）導入できます')
+      const price = W.initialFee + E.handheld.price * cmd.handhelds + (s.company.labels ? 0 : E.labels.price)
+      if (!canPay(s, price)) return ng('現金が足りません')
+      if (!s.company.labels) startLabels(s)
+      buyWmsPackage(s, cmd.handhelds)
+      return ok
+    }
+    case 'wmsSubscribe': {
+      if (subscribed(s, cmd.module)) return ng('もう契約しています')
+      if (!unlocked(s, cmd.module)) return ng(MOD[cmd.module].part === 3 ? 'AI・自動化は、会社が大きくなって AI 時代が来てから（ランク 3）' : 'この機能は第2部（WMS の学習完了のあと）から')
+      if (cmd.module === 'core') {
+        if (s.progress.stage < 3) return ng('WMS は、倉庫が複雑になってから（Stage 3 から）導入できます')
+        const price = W.initialFee + (s.company.labels ? 0 : E.labels.price) + E.handheld.price * (cmd.handhelds ?? 0)
+        if (!canPay(s, price)) return ng('現金が足りません')
+        // 棚番号（ロケーション）がないと WMS は場所を持てない。ラベルも一緒に貼る
+        if (!s.company.labels) startLabels(s)
+        buyHandhelds(s, cmd.handhelds ?? 0)
+      } else if (!subscribed(s, 'core')) return ng('先に土台（在庫・ロケーション管理）を契約してください')
+      subscribe(s, cmd.module)
+      return ok
+    }
+    case 'wmsUnsubscribe': {
+      if (!subscribed(s, cmd.module)) return ng('契約していません')
+      if (s.company.wms === 'stocktake' && cmd.module === 'core') return ng('導入の棚卸中は解約できません')
+      unsubscribe(s, cmd.module)
+      return ok
+    }
+    case 'buyHandhelds': {
+      if (cmd.n < 1) return ng('1台以上')
+      if (!canPay(s, E.handheld.price * cmd.n)) return ng('現金が足りません')
+      buyHandhelds(s, cmd.n)
+      return ok
+    }
+    case 'fund':
+      return fund(s, cmd.kind, cmd.amount)
+    case 'repayFounder':
+      return repayFounder(s, cmd.amount)
+    case 'stocktake': {
+      if (s.company.wms === 'stocktake' || s.company.wms === 'installing') return ng('WMS の導入中です')
+      if (!startStocktake(s)) return ng('棚卸はもう始めています（またはラックがありません）')
+      return ok
+    }
+    case 'emergencyLoan': {
+      // 自動プレイヤー用：使える資金調達を安い順に使う
+      if (s.phase !== 'shortage') return ng('資金ショートの時だけ使えます')
+      return autoFund(s) ? ok : ng('どの手段を使っても足りません')
+    }
+    case 'declareBankruptcy': {
+      if (s.phase !== 'shortage') return ng('資金ショートの時だけ選べます')
+      s.phase = 'bankrupt'
+      notify(s, '会社は倒産しました', 'bad')
+      return ok
+    }
+    case 'setting': {
+      s.settings[cmd.key] = cmd.value
+      if (cmd.key === 'overtime' && !cmd.value) dispatchWork(s)
+      return ok
+    }
+    case 'hireTemp': {
+      const t = config.part2.temp
+      if (!s.career.part2) return ng('派遣は第2部から使えます')
+      if (cmd.days < t.minDays) return ng(`派遣は ${t.minDays}日から`)
+      if (!canPay(s, t.fee)) return ng('現金が足りません')
+      if (s.staff.filter((w) => w.firedT === null).length >= maxStaff(s)) return ng(`今の会社のランクでは、${maxStaff(s)}人までです`)
+      hireTemp(s, cmd.days)
+      return ok
+    }
+    case 'ackCard': {
+      const id = s.progress.cardQueue.shift()
+      if (id) s.progress.cardsSeen.push(id)
+      return ok
+    }
+  }
+}
