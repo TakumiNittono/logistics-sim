@@ -11,7 +11,7 @@ import { post } from './ledger'
 import { card, notify, once } from './notify'
 import { schedule } from './queue'
 import * as rng from './rng'
-import type { GameState, Order, Slot, StageLot, Step, Task, Vec2, Worker } from './types'
+import type { GameState, Order, Slot, PickMethod, StageLot, Step, Task, Vec2, Worker } from './types'
 import { MAIN_AISLE_Z, route, skuCountInWarehouse, slotList, stagingCell, walkSeconds } from './warehouse'
 import { afterTask, clockOut } from './staff'
 import { finishStocktake } from './stocktake'
@@ -60,12 +60,18 @@ function dur(w: Worker, sec: number): number {
 export function dispatchWork(s: GameState): void {
   if (s.phase !== 'running') return
   let orders: Order[] | null = null
+  // 今は取れない注文（ほかの人が同じ商品を取りに行っている等）。全員がそこで止まらないよう、飛ばして次を取る
+  const skip = new Set<string>()
   for (const w of s.staff) {
     if (w.state !== 'idle') continue
     // 待っている注文の一覧は 1 回だけ作る（人ごとに全部の注文をなめない）
     orders ??= waitingOrders(s)
-    const job = findJob(s, w, orders.filter((o) => o.status === 'waiting'))
-    if (job) startTask(s, w, job)
+    for (let tries = 0; tries < 8; tries++) {
+      const job = findJob(s, w, orders.filter((o) => o.status === 'waiting' && !skip.has(o.id)))
+      if (!job || startTask(s, w, job)) break
+      if (job.type !== 'pickpack') break
+      for (const id of job.orderIds ?? []) skip.add(id)
+    }
   }
 }
 
@@ -138,24 +144,33 @@ function findJob(s: GameState, w: Worker, orders: Order[]): Task | null {
   return s.tasks.filter((t) => t.status === 'open' && !(late && (t.type === 'cycle' || t.type === 'relocate'))).sort((a, b) => a.priority - b.priority)[0] ?? null
 }
 
+/** 今のピッキング方式。まとめ取り・トータルは WMS の「順路・まとめ取り」がある時だけ */
+export function pickMethod(s: GameState): PickMethod {
+  if (!has(s, 'pickRoute')) return 'single'
+  return s.settings.pickMethod ?? 'batch'
+}
+export const SORT_PER_UNIT = 4
+export const BATCH_SLOT_SEC = 3
+
 function pickpackTask(s: GameState, _w: Worker, first: Order[], all: Order[]): Task | null {
   if (s.tables.length === 0) return null
   // 梱包台の数より多くの人がピッキングしても、待つだけで意味がない（台数 ＋ 1 人まで）
   const picking = s.tasks.filter((t) => t.type === 'pickpack' && t.status === 'active').length
   if (picking >= s.tables.length + 1) return null
-  const batch = has(s, 'pickRoute') ? O.batchPickWms : 1
+  const method = pickMethod(s)
+  const batch = method === 'single' ? 1 : Math.max(2, s.settings.batchSize ?? O.batchPickWms)
   const chosen: Order[] = []
   for (const o of [...first, ...all]) {
     if (chosen.length >= batch) break
     if (!chosen.includes(o)) chosen.push(o)
   }
   if (!ensureBoxes(s, chosen.length)) return null
-  return { id: `t${s.idSeq++}`, type: 'pickpack', status: 'open', assignee: null, createdT: s.time, orderIds: chosen.map((o) => o.id), priority: 2 }
+  return { id: `t${s.idSeq++}`, type: 'pickpack', status: 'open', assignee: null, createdT: s.time, orderIds: chosen.map((o) => o.id), priority: 2, method }
 }
 
 // ───────────── 作業の開始 ─────────────
 
-function startTask(s: GameState, w: Worker, task: Task): void {
+function startTask(s: GameState, w: Worker, task: Task): boolean {
   // ハンディ端末：WMS 稼働中は、空いている端末があれば持っていく
   const scannersInUse = s.staff.filter((x) => x.scanner && x.state === 'busy').length
   w.scanner = s.company.wms === 'active' && scannersInUse < s.company.handhelds
@@ -163,7 +178,7 @@ function startTask(s: GameState, w: Worker, task: Task): void {
   if (!steps) {
     // 配置替えの指示が古くなった（移す先が埋まった・移す物を取り出し中）→ 捨てて、次の仕事を探せるようにする
     if (task.type === 'relocate') s.tasks = s.tasks.filter((t) => t !== task)
-    return
+    return false
   }
   task.status = 'active'
   task.assignee = w.id
@@ -171,6 +186,7 @@ function startTask(s: GameState, w: Worker, task: Task): void {
   w.taskId = task.id
   w.state = 'busy'
   runSteps(s, w, steps)
+  return true
 }
 
 /** 手順を始める（作業以外の「帰る」「昼休み」でも使う） */
@@ -206,8 +222,24 @@ export function onStep(s: GameState, data: Record<string, number | string>): voi
     w.move = null
   }
   addWorkSec(s, st)
+  const task = w.taskId ? s.tasks.find((t) => t.id === w.taskId) : undefined
+  if (task?.type === 'pickpack') addPickStat(s, task, st)
   applyEffect(s, w, st)
   nextStep(s, w)
+}
+
+function addPickStat(s: GameState, task: Task, st: Step): void {
+  // 方式を比べるのは WMS が動いてから（紙の頃の「探す」が混ざると比べられない）
+  if (s.company.wms !== 'active') return
+  const m = task.method ?? 'single'
+  s.pickStats ??= {}
+  const x = (s.pickStats[m] ??= { orders: 0, walk: 0, search: 0, pick: 0, sort: 0, pack: 0 })
+  if (st.kind === 'walk') x.walk += st.dur
+  else if (st.kind === 'search') x.search += st.dur
+  else if (st.kind === 'pick') x.pick += st.dur
+  else if (st.kind === 'sort') x.sort += st.dur
+  else if (st.kind === 'pack' || st.kind === 'wait') x.pack += st.dur
+  else if (st.kind === 'drop') x.orders += task.orderIds?.length ?? 0
 }
 
 function addWorkSec(s: GameState, st: Step): void {
@@ -217,6 +249,7 @@ function addWorkSec(s: GameState, st: Step): void {
     case 'search': k.search += st.dur; break
     case 'pick': k.pick += st.dur; break
     case 'pack': k.pack += st.dur; break
+    case 'sort': k.pack += st.dur; break
     case 'inspect': k.inspect += st.dur; break
     case 'take': case 'put': k.putaway += st.dur; break
     case 'wait': s.kpi.waitSec = (s.kpi.waitSec ?? 0) + st.dur; break
@@ -445,9 +478,54 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
       if (left > 0) feasible = false
     }
     if (!feasible) {
-      // 実物はあるが、ほかの人が取りに行く予定の分 → 今回は見送るだけ
-      const physical = o.lines.every((l) => (byReal.get(l.skuId) ?? []).filter((x) => x.skuId === l.skuId && (!fefo || shippable(s, x, o))).reduce((a, x) => a + x.actual, 0) >= l.qty)
-      if (!physical) backorder(s, o, '在庫が足りないため')
+      const real = (l: { skuId: string }) => (byReal.get(l.skuId) ?? []).filter((x) => x.skuId === l.skuId && (!fefo || shippable(s, x, o)))
+      const physical = o.lines.every((l) => real(l).reduce((a, x) => a + x.actual, 0) >= l.qty)
+      if (!physical) {
+        backorder(s, o, '在庫が足りないため')
+        continue
+      }
+      // 帳簿では足りないのに、棚には（ほかの人の取り出し予定を引いても）ある＝帳簿の付け忘れ・数え間違い。
+      // 現場で棚を数えて帳簿を実物に合わせ、出荷する（放っておくと、この注文で全員が止まってしまう）
+      const free = (x: Slot) => x.actual - x.outgoing - (reserved[x.id] ?? 0)
+      if (m !== 'analog' && o.lines.every((l) => real(l).reduce((a, x) => a + Math.max(0, free(x)), 0) >= l.qty)) {
+        for (const l of o.lines)
+          for (const x of real(l)) {
+            if (x.bookSkuId === l.skuId && x.book === x.actual) continue
+            const before = x.bookSkuId === l.skuId ? x.book : 0
+            x.bookSkuId = l.skuId
+            x.book = x.actual
+            byBook.get(l.skuId)?.includes(x) || (byBook.get(l.skuId) ?? byBook.set(l.skuId, []).get(l.skuId)!).push(x)
+            tx(s, {
+              kind: 'count', who: w.name, from: 'paper', to: wmsOn(s) ? 'wms' : 'paper', ref: o.id, table: `在庫（${locCode(s, x)}）`, before: `${before}個`, after: `${x.book}個`,
+              text: `${locCode(s, x)}：帳簿では ${before} 個なのに棚には ${x.actual} 個 → 数え直して帳簿を直した`,
+              truth: '前に棚入れ・ピッキングで帳簿の付け忘れがあった',
+            })
+          }
+        s.kpi.bookFixed = (s.kpi.bookFixed ?? 0) + 1
+        if (once(s, 'bookFix', dayIndex(s.time)))
+          notify(s, `📋 帳簿では「足りない」のに、棚には商品がありました（帳簿の付け忘れ）。数え直して帳簿を直し、出荷します。棚卸・バーコードで防げます`, 'warn')
+        // 直した帳簿で、もう一度この注文の取り方を決める
+        const again: Visit[] = []
+        let ok2 = true
+        for (const line of o.lines) {
+          let left = line.qty
+          const cands = (byBook.get(line.skuId) ?? []).filter((x) => x.bookSkuId === line.skuId && x.book - x.outgoing - (reserved[x.id] ?? 0) > 0 && (!fefo || shippable(s, x, o)))
+          if (fefo) cands.sort((a, b) => (a.exp ?? 1e9) - (b.exp ?? 1e9))
+          for (const x of cands) {
+            if (left <= 0) break
+            const q = Math.min(x.book - x.outgoing - (reserved[x.id] ?? 0), left)
+            again.push({ slot: x, qty: q, order: o, skuId: line.skuId })
+            left -= q
+          }
+          if (left > 0) ok2 = false
+        }
+        if (ok2) {
+          for (const v of again) reserved[v.slot.id] = (reserved[v.slot.id] ?? 0) + v.qty
+          visits.push(...again)
+          ok.push(o)
+        }
+      }
+      // それ以外（実物はあるが、ほかの人が取りに行く予定の分）→ 今回は見送るだけ
       continue
     }
     for (const v of plan) reserved[v.slot.id] = (reserved[v.slot.id] ?? 0) + v.qty
@@ -479,7 +557,7 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
       }
       single += walkSeconds(route(p, tableIn))
     }
-    visits.sort((a, b) => a.slot.access.x - b.slot.access.x || a.slot.access.z - b.slot.access.z)
+    visits.sort((a, b) => a.slot.access.x - b.slot.access.x || a.slot.access.z - b.slot.access.z || (a.slot.id < b.slot.id ? -1 : a.slot.id > b.slot.id ? 1 : 0))
     let batched = 0
     let p = w.pos
     for (const v of visits) {
@@ -505,7 +583,15 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
   let pos = w.pos
   const search = searchSeconds(s, m)
   if (s.company.wms === 'active') addEffect(s, 'core', (searchSeconds(s, baseMode(s)) - search) * visits.length)
+  const method = task.method ?? 'single'
+  let prevSlot: string | null = null
   for (const v of visits) {
+    // トータルピッキング：同じ棚の 2 件目からは、歩かず・探さず、数を足して取るだけ
+    if (method === 'total' && prevSlot === v.slot.id) {
+      steps.push({ kind: 'pick', dur: dur(w, O.pickPerUnit * v.qty), label: `同じ棚でまとめて取る（${s.skus[v.skuId].name} ×${v.qty}・合計に足す）`, slotId: v.slot.id, qty: v.qty, orderId: v.order.id, skuId: v.skuId })
+      continue
+    }
+    prevSlot = v.slot.id
     if (asrsRack(s, v.slot.rackId)) {
       // 自動倉庫：棚が人の前（出口）まで来る。歩く・探すがほぼいらない
       steps.push({ kind: 'search', dur: dur(w, 25), label: `自動倉庫が ${locCode(s, v.slot)} の箱を出口まで運んでくる` })
@@ -524,7 +610,7 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
       steps.push({ kind: 'search', dur: config.ai.amr.wrongShelfSec, label: 'ロボットが違う棚へ行った（帳簿の場所が違う）' })
     }
     steps.push({ kind: 'search', dur: dur(w, search), label: m === 'analog' ? `商品を探している（${s.skus[v.skuId].name}）` : `棚番号で確認（${v.slot.id}）` })
-    const pickSec = v.order.b2b ? O.pickPerLine + config.part2.b2b.pickPerCase * Math.ceil(v.qty / s.skus[v.skuId].unitsPerCase) : O.pickPerLine + O.pickPerUnit * v.qty
+    const pickSec = (v.order.b2b ? O.pickPerLine + config.part2.b2b.pickPerCase * Math.ceil(v.qty / s.skus[v.skuId].unitsPerCase) : O.pickPerLine + O.pickPerUnit * v.qty) + (method === 'batch' && ok.length > 1 ? BATCH_SLOT_SEC : 0)
     steps.push({ kind: 'pick', dur: dur(w, pickSec), label: v.order.b2b ? `ケースで取る（${s.skus[v.skuId].name} ×${v.qty}）` : `ピッキング（${s.skus[v.skuId].name} ×${v.qty}）`, slotId: v.slot.id, qty: v.qty, orderId: v.order.id, skuId: v.skuId })
     pos = v.slot.access
   }
@@ -557,6 +643,11 @@ function claimTable(s: GameState, w: Worker): void {
   task.tableId = table.id
   const front = tableFront(table)
   const steps: Step[] = [walk(w.pos, front, w, '梱包台へ')]
+  // トータルピッキング：合計で取ってきた物を、梱包台で注文ごとに分ける（種まき）
+  if (task.method === 'total' && (task.orderIds?.length ?? 0) > 1) {
+    const units = (task.orderIds ?? []).reduce((a, id) => a + (s.orders.find((o) => o.id === id)?.lines.reduce((b, l) => b + l.qty, 0) ?? 0), 0)
+    steps.push({ kind: 'sort', dur: dur(w, units * SORT_PER_UNIT), label: `種まき：取ってきた ${units} 個を ${task.orderIds!.length} 件の注文ごとに仕分け` })
+  }
   for (const id of task.orderIds ?? []) {
     const o = s.orders.find((x) => x.id === id)
     if (!o || o.status !== 'picking') continue

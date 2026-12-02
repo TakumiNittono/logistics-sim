@@ -8,7 +8,7 @@ import { capacityHours, committedHours, quote } from '../sim/customers'
 import { cash } from '../sim/ledger'
 import { kpiView, wmsCompare } from '../sim/reports'
 import { deserialize } from '../sim/save'
-import type { Customer, Settings } from '../sim/types'
+import type { BoolSetting, Customer } from '../sim/types'
 import { searchSeconds } from '../sim/work'
 import { skuCountInWarehouse, totalSlots, usedSlots } from '../sim/warehouse'
 import { currentLogin } from '../game/cloud'
@@ -460,7 +460,7 @@ function SystemPanel() {
   const file = useRef<HTMLInputElement>(null)
   const months = g.months.slice(-6)
   const cmp = wmsCompare(g)
-  const setting = (key: keyof Settings, label: string) => (
+  const setting = (key: BoolSetting, label: string) => (
     <label className="flex items-center gap-2 text-sm">
       <input type="checkbox" checked={g.settings[key]} onChange={(e) => command({ type: 'setting', key, value: e.target.checked })} />
       {label}

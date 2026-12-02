@@ -276,10 +276,17 @@ export type Task = {
   /** 移動（AI 配置）の行き先 */
   toSlotId?: string
   fromSlotId?: string
+  /** ピッキングの方式（その作業を始めた時の設定） */
+  method?: PickMethod
 }
 
+/** ピッキングの方式：1 件ずつ／まとめ取り（仕切りカートで注文ごとに取る）／トータル（商品ごとに合計で取って、梱包台で種まき） */
+export type PickMethod = 'single' | 'batch' | 'total'
+/** 方式ごとの作業時間の記録（比べる用） */
+export type PickStat = { orders: number; walk: number; search: number; pick: number; sort: number; pack: number }
+
 export type StepKind =
-  | 'walk' | 'search' | 'inspect' | 'take' | 'put' | 'pick' | 'pack' | 'drop' | 'count' | 'label' | 'wait' | 'putback' | 'rest' | 'claim' | 'master' | 'relocate'
+  | 'walk' | 'search' | 'inspect' | 'take' | 'put' | 'pick' | 'pack' | 'drop' | 'count' | 'label' | 'wait' | 'putback' | 'rest' | 'claim' | 'master' | 'relocate' | 'sort'
 
 export type Step = {
   kind: StepKind
@@ -302,7 +309,7 @@ export type Step = {
 export type WorkerKind = 'founder' | 'fulltime' | 'parttime'
 
 /** 現場の声（docs/08 §10） */
-export type VoiceKey = 'walk' | 'search' | 'table' | 'mispick' | 'overtime' | 'mismatch' | 'late' | 'returns' | 'paperwork' | 'boxes' | 'quit' | 'robot'
+export type VoiceKey = 'idle' | 'inbound' | 'full' | 'walk' | 'search' | 'table' | 'mispick' | 'overtime' | 'mismatch' | 'late' | 'returns' | 'paperwork' | 'boxes' | 'quit' | 'robot'
 export type Voice = {
   id: string
   key: VoiceKey
@@ -435,6 +442,10 @@ export type Kpi = {
   misShip: number
   caughtAtCheck: number
   shortageFound: number
+  /** 帳簿が実物より少なくて、現場で数え直して直した回数 */
+  bookFixed?: number
+  /** 倉庫のせいで 7 日出せずにキャンセルされた注文 */
+  cancelled?: number
   stocktakeDiff: number
   backorders: number
   workSec: Record<'walk' | 'search' | 'pick' | 'pack' | 'inspect' | 'putaway' | 'other', number>
@@ -554,11 +565,18 @@ export type Career = {
   aiEra: boolean
 }
 
+/** オン・オフの設定だけ */
+export type BoolSetting = 'autoSkip' | 'pauseOnCard' | 'overtime' | 'autoReorderBoxes'
+
 export type Settings = {
   autoSkip: boolean
   pauseOnCard: boolean
   overtime: boolean
   autoReorderBoxes: boolean
+  /** ピッキングの方式（まとめ取り・トータルは WMS の「順路・まとめ取り」が必要） */
+  pickMethod?: PickMethod
+  /** まとめ取り・トータルで、一度に何件の注文を取るか */
+  batchSize?: number
 }
 
 export type Command =
@@ -585,13 +603,14 @@ export type Command =
   | { type: 'stocktake' }
   | { type: 'emergencyLoan' }
   | { type: 'declareBankruptcy' }
-  | { type: 'setting'; key: keyof Settings; value: boolean }
+  | { type: 'setting'; key: BoolSetting; value: boolean }
   | { type: 'ackCard' }
   | { type: 'hireTemp'; days: number }
   | { type: 'hearVoice'; id: string }
   | { type: 'expandBack' }
   | { type: 'buyTech'; id: import('./tech').TechId }
   | { type: 'stopTech'; id: import('./tech').TechId }
+  | { type: 'pickMethod'; method: PickMethod; size?: number }
 
 export type GameState = {
   version: number
@@ -658,6 +677,8 @@ export type GameState = {
   /** 現場の声 */
   voices: Voice[]
   /** 入れた技術と、入れた時刻（docs/08 §9） */
+  /** ピッキング方式ごとの作業時間（比べる用） */
+  pickStats?: Partial<Record<PickMethod, PickStat>>
   tech?: Partial<Record<import('./tech').TechId, number>>
   /** 今の時代（1〜7） */
   era?: number

@@ -75,7 +75,9 @@ export function sensibleDay(s: GameState): void {
   // 仕事が減ったら、パートから減らす（月初に判断）
   if (new Date(Date.UTC(2027, 3, 1 + day)).getUTCDate() === 1 && workers.length > 1) {
     const q = active.length ? quote(s, active[0]) : null
-    if (q && q.capacityHours > q.usedHours * 1.7 + 80) {
+    const lm = s.months[s.months.length - 1]?.kpi
+    const lateRate = lm ? lm.late / Math.max(1, lm.ordersShipped) : 0
+    if (q && q.capacityHours > q.usedHours * 1.7 + 80 && lateRate < 0.02) {
       const w = [...workers].reverse().find((x) => x.kind === 'parttime') ?? [...workers].reverse().find((x) => x.kind === 'fulltime')
       if (w) dispatch(s, { type: 'fire', workerId: w.id })
     }

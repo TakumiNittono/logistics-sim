@@ -11,11 +11,12 @@ import { addLoan, checkShortage, payday, payTax } from './finance'
 import { dayClose, dayStart, emptyKpi, inboundArrive, inboundUnloaded, monthEnd, orderArrive, pickupArrive, scheduleDay } from './flow'
 import { receivePayment } from './billing'
 import { cash, post } from './ledger'
-import { card, notify } from './notify'
+import { card, notify, once } from './notify'
+import { monthlyOutflow } from './advice'
 import { checkProgress, refreshObjectives } from './progress'
 import { peek, pop } from './queue'
 import { buyHandhelds, buyWmsPackage, startLabels, startStocktake } from './stocktake'
-import { emptyWms, MOD, needMaster, onSetupDone, subscribe, subscribed, unlocked, unsubscribe, W } from './wms'
+import { emptyWms, has, MOD, needMaster, onSetupDone, subscribe, subscribed, unlocked, unsubscribe, W } from './wms'
 import { autoFund, emptyFunding, fund, repayFounder } from './funding'
 import { emptyCareer, maxExpansions, maxStaff } from './career'
 import { hireTemp, returnArrive } from './part2'
@@ -176,6 +177,22 @@ function buyAsset(s: GameState, name: string, price: number, lifeMonths: number)
   card(s, 'assets')
 }
 
+/** 買い物・採用のあと、1 か月の資金繰りが回るかを確かめて、回らないなら知らせる（黒字でも現金が尽きる＝黒字倒産を防ぐ） */
+function cashCheck(s: GameState, what: string): void {
+  const out = monthlyOutflow(s)
+  const inflow = s.invoices.filter((i) => i.paidT === null && !i.factored && i.dueT - s.time < 31 * DAY).reduce((a, i) => a + i.amount, 0)
+  const have = cash(s) + inflow
+  if (have >= out) return
+  if (!once(s, 'cashCheck', dayIndex(s.time))) return
+  const ar = s.invoices.filter((i) => i.paidT === null && !i.factored).reduce((a, i) => a + i.amount, 0)
+  notify(
+    s,
+    `⚠️ 資金繰り注意（${what}のあと）：これから 1 か月の支払い 約${Math.round(out / 10000)}万円に対して、現金＋1 か月以内の入金は 約${Math.round(have / 10000)}万円。` +
+      `売掛金（まだ入金されていない代金）が 約${Math.round(ar / 10000)}万円あり、入金は 1〜2 か月後です。黒字でも現金が尽きると倒産します → 買い物・採用を控えるか、財務 → 資金調達で先に用意`,
+    'bad',
+  )
+}
+
 export function dispatch(s: GameState, cmd: Command): Result {
   if (s.phase === 'bankrupt') return ng('会社は倒産しました')
   if (cmd.type !== 'start' && s.phase === 'setup') return ng('先に会社を設立してください')
@@ -225,6 +242,7 @@ function apply(s: GameState, cmd: Command): Result {
       buyAsset(s, E.rack.name, E.rack.price, E.rack.lifeMonths)
       spot.used = true
       s.racks.push(makeRack(s, spot))
+      cashCheck(s, 'ラックの購入')
       if (s.company.labelsDone) s.tasks.push({ id: `t${s.idSeq++}`, type: 'labels', status: 'open', assignee: null, createdT: s.time, rackId: s.racks[s.racks.length - 1].id, priority: 5 })
       dispatchWork(s)
       return ok
@@ -276,6 +294,7 @@ function apply(s: GameState, cmd: Command): Result {
       s.company.expansions++
       s.layout = rebuildLayout(s.layout, s.layout.width + x.width)
       notify(s, `隣の区画を借り増ししました（家賃 +${x.rent.toLocaleString()}円/月）`, 'good')
+      cashCheck(s, '借り増し')
       return ok
     }
     case 'expandBack': {
@@ -323,6 +342,7 @@ function apply(s: GameState, cmd: Command): Result {
       if (!canPay(s, cost)) return ng('現金が足りません')
       if (s.staff.filter((w) => w.firedT === null).length >= maxStaff(s)) return ng(`今の会社のランクでは、${maxStaff(s)}人までです`)
       hire(s, cmd.kind)
+      cashCheck(s, '採用')
       checkProgress(s)
       return ok
     }
@@ -397,6 +417,14 @@ function apply(s: GameState, cmd: Command): Result {
     case 'setting': {
       s.settings[cmd.key] = cmd.value
       if (cmd.key === 'overtime' && !cmd.value) dispatchWork(s)
+      return ok
+    }
+    case 'pickMethod': {
+      if (cmd.method !== 'single' && !has(s, 'pickRoute')) return ng('まとめ取り・トータルピッキングは、WMS の「順路・まとめ取り」を契約すると選べます')
+      s.settings.pickMethod = cmd.method
+      if (cmd.size) s.settings.batchSize = Math.max(2, Math.min(20, Math.round(cmd.size)))
+      const name = { single: '1 件ずつ（シングル）', batch: 'まとめ取り（バッチ）', total: 'トータルピッキング（種まき）' }[cmd.method]
+      notify(s, `ピッキングの方式を「${name}」にしました${cmd.method === 'single' ? '' : `（一度に ${s.settings.batchSize ?? config.operations.batchPickWms} 件）`}。数日たったら WMS → 時間分析で比べてみましょう`, 'info')
       return ok
     }
     case 'hireTemp': {

@@ -6,7 +6,8 @@
 import { useState, type ReactNode } from 'react'
 import { config, HOUR } from '../sim/config'
 import { dayIndex } from '../sim/calendar'
-import type { GameState, WmsModuleId } from '../sim/types'
+import type { GameState, PickMethod, WmsModuleId } from '../sim/types'
+import { pickMethod } from '../sim/work'
 import { effectYen, has, masterSeconds, MOD, MODULE_IDS, monthlyFee, subscribed, unlocked, W } from '../sim/wms'
 import { aiSummary } from '../sim/ai'
 import { fmtDate } from '../sim/calendar'
@@ -304,6 +305,7 @@ function Modules({ g }: { g: GameState }) {
           </span>
         </div>
       )}
+      <PickMethodBox g={g} />
       {locked && !core && <p className="mb-2 text-xs text-amber-700">WMS は、倉庫が複雑になってから（Stage 3〜）契約できます。それまでは「業務の流れと記録」で、紙の記録のどこでミスが生まれるかを見ておきましょう。</p>}
       {GROUPS.map((grp) => {
         const ids = MODULE_IDS.filter((id) => (MOD[id].part ?? 1) === grp.part)
@@ -329,6 +331,86 @@ function Modules({ g }: { g: GameState }) {
           </div>
         )
       })}
+    </div>
+  )
+}
+
+const METHODS: { id: PickMethod; name: string; how: string; good: string; bad: string }[] = [
+  { id: 'single', name: '1 件ずつ（シングル）', how: '注文 1 件ごとに棚を回って、梱包台へ戻る', good: '仕分けがいらない・間違えにくい・急ぎの 1 件にすぐ対応', bad: '注文が多いと、同じ通路を何度も歩く' },
+  { id: 'batch', name: 'まとめ取り（バッチ）', how: '何件かの注文を、仕切りのあるカートで一度に回る。取る時に注文ごとの仕切りに入れる', good: '歩く距離が大きく減る', bad: '1 個ごとに「どの仕切りか」を確かめる手間（＋3 秒）' },
+  { id: 'total', name: 'トータルピッキング（種まき）', how: '何件ぶんの同じ商品を合計数で一度に取り、梱包台で注文ごとに分ける（種まき）', good: '同じ商品が多い注文（セール・定番品）だと、歩く・探すが一番少ない', bad: '梱包台での仕分けに 1 個 4 秒。商品がバラバラだと仕分けが増えるだけ' },
+]
+
+/** ピッキングの方式：選ぶ・比べる（docs/08 §6） */
+function PickMethodBox({ g }: { g: GameState }) {
+  const command = useGame((s) => s.command)
+  const say = useGame((s) => s.say)
+  const now = pickMethod(g)
+  const route = has(g, 'pickRoute')
+  const [size, setSize] = useState(g.settings.batchSize ?? config.operations.batchPickWms)
+  const st = g.pickStats ?? {}
+  const per = (m: PickMethod, k: 'walk' | 'search' | 'pick' | 'sort' | 'pack') => {
+    const x = st[m]
+    return x && x.orders > 0 ? Math.round(x[k] / x.orders) : null
+  }
+  const total = (m: PickMethod) => {
+    const x = st[m]
+    return x && x.orders > 0 ? Math.round((x.walk + x.search + x.pick + x.sort + x.pack) / x.orders) : null
+  }
+  return (
+    <div className="mb-3 rounded-xl bg-white p-3 ring-1 ring-slate-200">
+      <div className="mb-1 flex items-baseline gap-2">
+        <b className="text-sm">🛒 ピッキングの方式</b>
+        <span className="text-[11px] text-slate-500">WMS が「どの注文を、どの順で、何件まとめて取るか」を決める。方式を変えて、1 件あたりの時間を比べてみよう</span>
+      </div>
+      <div className="grid grid-cols-3 gap-2">
+        {METHODS.map((m) => {
+          const on = now === m.id
+          const can = m.id === 'single' || route
+          return (
+            <div key={m.id} className={`rounded-lg p-2 text-[11.5px] ring-1 ${on ? 'bg-emerald-50 ring-emerald-300' : 'bg-slate-50 ring-slate-200'}`}>
+              <div className="flex items-baseline justify-between">
+                <b className="text-[12.5px]">{m.name}</b>
+                {on ? <span className="text-[11px] font-bold text-emerald-700">使用中</span> : (
+                  <Btn small kind="ghost" disabled={!can} onClick={() => command({ type: 'pickMethod', method: m.id, size }).ok && say(`ピッキングを「${m.name}」にしました`)}>
+                    {can ? 'これにする' : '要：順路・まとめ取り'}
+                  </Btn>
+                )}
+              </div>
+              <div className="mt-0.5 text-slate-600">{m.how}</div>
+              <div className="mt-0.5 text-emerald-700">○ {m.good}</div>
+              <div className="text-rose-700">△ {m.bad}</div>
+            </div>
+          )
+        })}
+      </div>
+      <div className="mt-2 flex items-center gap-2 text-[11.5px]">
+        一度に取る注文
+        <input type="number" min={2} max={20} value={size} onChange={(e) => setSize(Math.max(2, Math.min(20, Number(e.target.value))))} className="w-12 rounded border border-slate-300 px-1" />件
+        <Btn small kind="ghost" disabled={now === 'single'} onClick={() => command({ type: 'pickMethod', method: now, size }).ok && say(`一度に ${size} 件にしました`)}>
+          変える
+        </Btn>
+        <span className="text-slate-500">多いほど歩きは減るが、1 回の作業が長くなり、締めの直前に来た注文が乗りにくい</span>
+      </div>
+      <table className="num mt-2 w-full text-[11.5px]">
+        <thead>
+          <tr className="text-left text-slate-500">
+            <th>1 件あたり（秒・WMS 稼働後の実績）</th><th className="text-right">歩く</th><th className="text-right">探す</th><th className="text-right">取る</th><th className="text-right">仕分け</th><th className="text-right">梱包</th><th className="text-right">合計</th><th className="text-right">件数</th>
+          </tr>
+        </thead>
+        <tbody>
+          {METHODS.map((m) => (
+            <tr key={m.id} className={now === m.id ? 'font-bold' : ''}>
+              <td>{m.name}</td>
+              {(['walk', 'search', 'pick', 'sort', 'pack'] as const).map((k) => (
+                <td key={k} className="text-right">{per(m.id, k) ?? '—'}</td>
+              ))}
+              <td className="text-right">{total(m.id) ?? '—'}</td>
+              <td className="text-right">{st[m.id]?.orders ?? 0}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   )
 }

@@ -116,7 +116,7 @@ export const config = {
       start: 70,
       /** 集荷の日ごと：全部締めどおりなら + 、遅れがあれば遅れの割合に応じて最大 − */
       onTimeDay: 0.4,
-      lateDayMax: 3,
+      lateDayMax: 2,
       misShip: -4,
       cleanMonth: 2,
       churnBelow: 30,
@@ -174,7 +174,7 @@ export const config = {
       inboundScan: { name: '入荷検品（バーコード）', short: '入荷検品', monthly: 8_000, scan: true, pain: '数え間違い・検品が遅い', desc: '入荷予定データと商品のバーコードを照らし合わせて数える。目で数えるより速く、数え間違いがほぼなくなる。' },
       pickScan: { name: 'ピッキング照合（バーコード）', short: 'ピッキング照合', monthly: 8_000, scan: true, pain: '取り間違い', desc: '取る時に棚番号と商品のバーコードを読む。違う商品を取るとその場で端末が鳴る。' },
       shipScan: { name: '出荷検品（バーコード）', short: '出荷検品', monthly: 6_000, scan: true, pain: '誤出荷が外に出る', desc: '箱に詰める前に、注文と商品を照合する。最後の砦。目で確かめるより速く、ほぼ見逃さない。' },
-      pickRoute: { name: 'ピッキング最適化', short: '順路・まとめ取り', monthly: 10_000, scan: false, pain: '歩く時間が長い', desc: 'ピッキングリストを歩く順に並べ、複数の注文をまとめて取る（トータルピッキング）。歩く距離が減る。' },
+      pickRoute: { name: 'ピッキング最適化', short: '順路・まとめ取り', monthly: 10_000, scan: false, pain: '歩く時間が長い', desc: 'ピッキングリストを歩く順に並べ、複数の注文をまとめて取れるようにする。方式（まとめ取り・トータルピッキング）と一度に取る件数を選べる。歩く距離が減る。' },
       slotting: { name: 'ロケーション最適化（ABC分析）', short: 'ABC配置', monthly: 8_000, scan: false, pain: '売れ筋が奥にある', desc: 'よく出る商品（A）を梱包台に近く取りやすい段へ、あまり出ない商品（C）を奥へ置くよう、棚入れ先を指示する。' },
       cycleCount: { name: '循環棚卸', short: '循環棚卸', monthly: 5_000, scan: false, pain: '一斉棚卸で仕事が止まる', desc: '毎日 1 ラックずつ、手が空いた時に数えてズレを直す。倉庫を止める一斉棚卸がいらなくなる。' },
       shipLabel: { name: '送り状発行連携', short: '送り状', monthly: 5_000, scan: false, pain: '送り状の手書き', desc: '出荷指示から配送会社の送り状を自動で印刷する。手書きの時間（1件30秒）がなくなる。' },

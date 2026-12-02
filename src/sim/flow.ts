@@ -7,7 +7,7 @@ import { cash, plForMonth } from './ledger'
 import { monthlyCredit } from './funding'
 import { dailyCycle, monthlyFee } from './wms'
 import { fiscalYearEnd, monthEndCosts } from './finance'
-import { card, notify } from './notify'
+import { card, notify, once } from './notify'
 import { checkProgress, monthCards } from './progress'
 import { schedule } from './queue'
 import * as rng from './rng'
@@ -107,6 +107,14 @@ export function dayStart(s: GameState): void {
 export function orderArrive(s: GameState, customerId: string): void {
   const c = s.customers.find((x) => x.id === customerId)
   if (!c || c.status !== 'active') return
+  // 出荷開始は、最初の入荷を棚に入れ終わってから（荷主はそれまで通販サイトで「入荷待ち」にしておく）。
+  // 2 週間たっても終わらなければ、待ちきれずに始めてしまう
+  const first = s.inbounds.find((i) => i.customerId === c.id && i.initial)
+  if (first && first.status !== 'done' && s.time - first.arriveT < 14 * DAY) {
+    if (once(s, `startWait:${c.id}`, dayIndex(s.time)))
+      notify(s, `${c.name}：最初の入荷がまだ棚に入り終わっていないので、出荷開始を待ってもらっています（検品・棚入れを急ぎましょう）`, 'info')
+    return
+  }
   const lines: Order['lines'] = []
   const day = dayIndex(s.time)
   if (c.b2b) {
@@ -208,22 +216,60 @@ export function pickupArrive(s: GameState): void {
   if (n.hayate > 0 || b2b) s.trucks.push({ id: `tr${s.idSeq++}`, kind: 'carrier', carrier: 'hayate', arriveT: s.time - 3 * 60, leaveT: s.time + 20 * 60, driveSec: 30, size: sz(n.hayate, b2b), bay: 1, load: n.hayate })
 }
 
-/** 受けてから 7 日たっても手を付けていない注文は、お客さんがキャンセルする（荷主の満足度が下がる） */
+/**
+ * 受けてから 7 日たっても出せなかった注文は、お客さんがキャンセルする。
+ * - 倉庫のせい（手が回らない・入荷した物をまだ棚に入れていない）→ 荷主の満足度が下がる（遅れの罰と二重にならないよう小さめ）
+ * - 荷主のせい（荷主の在庫がそもそも足りない）→ 満足度は下がらない
+ */
 const CANCEL_DAYS = 7
 function cancelStale(s: GameState): void {
   const limit = s.time - CANCEL_DAYS * DAY
   const gone = s.orders.filter((o) => (o.status === 'waiting' || o.status === 'backorder') && o.receivedT < limit)
   if (gone.length === 0) return
+  // 入荷場・届いたトラックにある商品（＝倉庫の中にはあるのに、まだ棚に入っていない）
+  const inHouse = new Set<string>()
+  for (const l of s.staging) inHouse.add(l.skuId)
+  for (const ib of s.inbounds) if (ib.status === 'arrived') for (const l of ib.lines) inHouse.add(l.skuId)
+  const ours = (o: (typeof gone)[number]) => o.status === 'waiting' || o.lines.some((l) => inHouse.has(l.skuId))
   const per = new Map<string, number>()
-  for (const o of gone) per.set(o.customerId, (per.get(o.customerId) ?? 0) + 1)
+  let mine = 0
+  for (const o of gone)
+    if (ours(o)) {
+      mine++
+      per.set(o.customerId, (per.get(o.customerId) ?? 0) + 1)
+    }
   const ids = new Set(gone.map((o) => o.id))
   s.orders = s.orders.filter((o) => !ids.has(o.id))
   for (const [cid, n] of per) {
     const c = s.customers.find((x) => x.id === cid)
-    if (c) changeSatisfaction(c, -Math.min(10, n))
+    if (c) changeSatisfaction(c, -Math.min(3, Math.ceil(n / 10)))
   }
   s.counters.cancelledOrders = (s.counters.cancelledOrders ?? 0) + gone.length
-  notify(s, `❌ ${CANCEL_DAYS} 日たっても出せなかった注文 ${gone.length} 件が、お客さんにキャンセルされました（荷主の満足度が下がりました）。人手か在庫が足りていません`, 'bad')
+  s.kpi.cancelled = (s.kpi.cancelled ?? 0) + mine
+  if (mine > 0) {
+    const staged = s.staging.length
+    const why = staged > 0 ? `入荷場に棚入れ待ちが ${staged} 山あります。検品・棚入れが追いついていません` : '出荷の人手が足りていません'
+    notify(s, `❌ ${CANCEL_DAYS} 日たっても出せなかった注文 ${mine} 件がキャンセルされました（荷主の満足度が下がりました）。${why} → 人を増やすか、受ける荷主を減らす`, 'bad')
+  }
+  if (gone.length > mine)
+    notify(s, `荷主の在庫切れで出せなかった注文 ${gone.length - mine} 件が取り消されました（荷主側の在庫不足なので、満足度は下がりません）`, 'info')
+}
+
+/** 荷主の満足度が危ない時は、解約される前に知らせる（週に 1 回まで） */
+function warnSatisfaction(s: GameState): void {
+  const sat = config.customers.satisfaction
+  const week = Math.floor(dayIndex(s.time) / 7)
+  for (const c of s.customers) {
+    if (c.status !== 'active' || c.satisfaction >= 40) continue
+    if (!once(s, `satw:${c.id}`, week)) continue
+    const k = s.kpi
+    const why = [k.late > 0 && `遅れ ${k.late} 件`, k.misShip > 0 && `誤出荷 ${k.misShip} 件`, (k.cancelled ?? 0) > 0 && `キャンセル ${k.cancelled} 件`].filter(Boolean).join('・')
+    notify(
+      s,
+      `⚠️ ${c.name} の満足度が ${Math.round(c.satisfaction)} です（今月：${why || '目立つ問題なし'}）。月末に ${sat.terminateBelow} 未満で途中解約、契約更新の時に ${sat.churnBelow} 未満なら更新されません。締めどおりに出せば毎日少しずつ戻ります`,
+      'bad',
+    )
+  }
 }
 
 export function dayClose(s: GameState): void {
@@ -235,6 +281,7 @@ export function dayClose(s: GameState): void {
   }
   postRecords(s)
   cancelStale(s)
+  warnSatisfaction(s)
   s.trucks = s.trucks.filter((t) => t.leaveT + t.driveSec > s.time)
   checkForecast(s)
   checkProgress(s)

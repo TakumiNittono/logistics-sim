@@ -82,6 +82,24 @@ export function advise(s: GameState, cashNow: number): Advice[] {
   const used = committedHours(s)
   if (active.length > 0 && used > cap * 1.05)
     add({ id: 'capacity', tone: 'warn', title: '人手が足りていない', body: `お客さんの作業は月 約${Math.round(used)}時間、今の人手は ${Math.round(cap)}時間。遅れはお客さんの満足度を下げます。人材 → パートなら 1人 月 約${yen(5 * 21 * config.staff.parttime.hourly * 1.15)}。`, panel: 'staff' })
+  // 人が多すぎる：見積の時間ではなく、先月「実際に作業していた時間」と払った勤務時間で比べる（遅れが出ている時は出さない）
+  const hiredN = working.filter((w) => w.kind !== 'founder' && !w.robot).length
+  if (last && hiredN >= 2 && last.kpi.late / Math.max(1, last.kpi.ordersShipped) < 0.02 && k.late / Math.max(1, k.ordersShipped) < 0.02) {
+    const sh = config.staff.shift
+    const ftH = (sh.end - sh.start - (sh.lunchEnd - sh.lunchStart)) / 3600
+    const ptH = (config.staff.parttime.end - config.staff.parttime.start) / 3600
+    const paid = working.filter((w) => !w.robot).reduce((a, w) => a + (w.kind === 'parttime' ? ptH : ftH) * 21, 0)
+    const worked = (Object.values(last.kpi.workSec).reduce((a, b) => a + b, 0) + (last.kpi.waitSec ?? 0)) / 3600
+    if (paid > 0 && worked < paid * 0.45) {
+      const ptMonth = ptH * 21 * config.staff.parttime.hourly * (1 + config.staff.parttime.burden)
+      const extra = Math.floor((paid - worked / 0.75) / (ptH * 21))
+      if (extra >= 1)
+        add({ id: 'overstaff', tone: 'warn', title: '人が多すぎる（もうけを削っている）', body: `先月、払った勤務時間 約${Math.round(paid)}時間のうち、作業していたのは 約${Math.round(worked)}時間（${Math.round((worked / paid) * 100)}%）。パート換算で約 ${extra} 人分が余っています（1 人 月 約${yen(ptMonth)}）。営業で荷主を増やすか、パートから減らしましょう。`, panel: 'staff' })
+    }
+  }
+  const stale = s.orders.filter((o) => o.status === 'waiting' && s.time - o.receivedT > 3 * 86400).length
+  if (stale > 0)
+    add({ id: 'staleOrders', tone: 'bad', title: `3 日以上出せていない注文が ${stale} 件`, body: '7 日たつとキャンセルされ、荷主の満足度が下がります。WMS 画面の「受注」で、止まっている理由（欠品・棚入れ待ち・人手）を確かめましょう。', panel: 'staff' })
   if (k.overtimeHours > 20 && used <= cap * 1.05)
     add({ id: 'overtime', tone: 'tip', title: '残業が多い', body: `今月の残業 ${Math.round(k.overtimeHours)}時間。正社員の残業代は 1.25 倍。忙しい時間だけのパートの方が安くつくことがあります。`, panel: 'staff' })
   if (k.late > 0 && k.late / Math.max(1, k.ordersShipped) > 0.05)

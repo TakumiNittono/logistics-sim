@@ -3,7 +3,8 @@ import { fmtDate } from '../sim/calendar'
 import { useGame } from '../game/store'
 import { Btn } from './common'
 
-const fmtV = (key: string, v: number) => (['walk', 'search', 'table', 'late'].includes(key) ? `${Math.round(v * 100)}%` : key === 'overtime' ? `${v.toFixed(1)}h` : String(Math.round(v)))
+const fmtV = (key: string, v: number) =>
+  ['idle', 'walk', 'search', 'table', 'late', 'full'].includes(key) ? `${v < 0.1 ? (v * 100).toFixed(1) : Math.round(v * 100)}%` : key === 'overtime' ? `${v.toFixed(1)}h` : String(Math.round(v))
 
 export function Voices() {
   const g = useGame((s) => s.game)!
@@ -16,7 +17,7 @@ export function Voices() {
     <div className="mb-5 rounded-2xl bg-white p-4 ring-1 ring-slate-200">
       <div className="mb-2 flex items-baseline justify-between">
         <b>💬 現場の声</b>
-        <span className="text-xs text-slate-500">毎週月曜の朝、先週の記録から出ます。原因を確かめて手を打つと、数字が良くなった週に「解決」します</span>
+        <span className="text-xs text-slate-500">毎週月曜の朝、先週の記録から「足りない物・時間がかかっている事」と打てる手を出します。数字が目安まで良くなった週に「解決」します</span>
       </div>
       {open.length === 0 && <p className="text-sm text-slate-400">今は困りごとの声はありません。</p>}
       <div className="grid grid-cols-2 gap-3">
@@ -26,9 +27,10 @@ export function Voices() {
               <b>{v.who}</b>「{v.text}」
             </div>
             <div className="mt-1 text-xs text-slate-600">
-              記録：{v.cause}（今週 {fmtV(v.key, v.now)}／解決の目安 {fmtV(v.key, v.off)} 以下）{(v.weeks ?? 0) >= 2 && <b className="ml-1 text-rose-600">{v.weeks}週放置・やる気が下がっています</b>}
+              {v.cause}（今週 {fmtV(v.key, v.now)}／解決の目安 {fmtV(v.key, v.off)} 以下）{(v.weeks ?? 0) >= 2 && <b className="ml-1 text-rose-600">{v.weeks}週放置・やる気が下がっています</b>}
             </div>
-            <ul className="mt-1 list-disc pl-4 text-xs text-slate-700">
+            <div className="mt-1 text-xs font-bold text-emerald-700">改善策</div>
+            <ul className="list-disc pl-4 text-xs text-slate-700">
               {v.hints.map((h) => (
                 <li key={h}>{h}</li>
               ))}
