@@ -53,7 +53,7 @@ function Invalidator() {
  * 以前は版番号で毎回 3D 全体を作り直していて、1 回 40〜60ms 止まっていた。
  */
 function structureKey(g: GameState): string {
-  return [g.layout.width, g.company.name, g.company.office ? 1 : 0, g.racks.map((r) => `${r.id}:${r.code}`).join(','), g.tables.map((t) => t.id).join(',')].join('|')
+  return [g.layout.width, g.layout.back ?? 0, g.company.name, g.company.office ? 1 : 0, g.racks.map((r) => `${r.id}:${r.code}`).join(','), g.tables.map((t) => t.id).join(',')].join('|')
 }
 
 function SceneRoot() {
@@ -64,7 +64,7 @@ function SceneRoot() {
     <>
       <CameraRig width={width} />
       <Lights />
-      <Diorama width={width} />
+      <Diorama width={width} back={game.layout.back ?? 0} />
       <Building game={game} />
       <Zones game={game} />
       <RackFrames racks={game.racks} />
@@ -169,10 +169,10 @@ function Lights() {
 
 // ───────────── 土台・道路・木 ─────────────
 
-function Diorama({ width }: { width: number }) {
+function Diorama({ width, back }: { width: number; back: number }) {
   const x0 = -9
   const x1 = width + 9
-  const z0 = -6
+  const z0 = -6 + back
   const z1 = 23
   const w = x1 - x0
   const d = z1 - z0
@@ -378,6 +378,7 @@ function Fence({ x0, x1, z }: { x0: number; x1: number; z: number }) {
 
 function Building({ game }: { game: GameState }) {
   const W = game.layout.width
+  const B = game.layout.back ?? 0
   const D = DEPTH
   const H = 4.2
   const low = 0.9
@@ -401,32 +402,32 @@ function Building({ game }: { game: GameState }) {
   const windows = Array.from({ length: Math.floor(W / 4) }, (_, i) => 2 + i * 4)
   return (
     <group>
-      <mesh position={[W / 2, -0.02, D / 2]} receiveShadow>
-        <boxGeometry args={[W, 0.06, D]} />
+      <mesh position={[W / 2, -0.02, (D + B) / 2]} receiveShadow>
+        <boxGeometry args={[W, 0.06, D - B]} />
         <meshStandardMaterial color={P.floor} roughness={0.85} />
       </mesh>
       {/* 奥の高い壁（窓つき）と左の高い壁 */}
-      <mesh position={[W / 2, H / 2, -t / 2]} castShadow receiveShadow>
+      <mesh position={[W / 2, H / 2, B - t / 2]} castShadow receiveShadow>
         <boxGeometry args={[W + t * 2, H, t]} />
         <meshStandardMaterial color={P.wall} roughness={0.9} />
       </mesh>
-      <mesh position={[W / 2, H + 0.08, -t / 2]}>
+      <mesh position={[W / 2, H + 0.08, B - t / 2]}>
         <boxGeometry args={[W + t * 2 + 0.1, 0.16, t + 0.12]} />
         <meshStandardMaterial color={P.wallTrim} />
       </mesh>
       {windows.map((wx) => (
-        <mesh key={wx} position={[wx, H * 0.68, 0.01]}>
+        <mesh key={wx} position={[wx, H * 0.68, B + 0.01]}>
           <planeGeometry args={[2.4, 0.9]} />
           <meshStandardMaterial color={P.window} roughness={0.2} metalness={0.1} />
         </mesh>
       ))}
-      <mesh position={[-t / 2, H / 2, D / 2]} castShadow receiveShadow>
-        <boxGeometry args={[t, H, D]} />
+      <mesh position={[-t / 2, H / 2, (D + B) / 2]} castShadow receiveShadow>
+        <boxGeometry args={[t, H, D - B]} />
         <meshStandardMaterial color={P.wall} roughness={0.9} />
       </mesh>
       {/* 右と手前は低く切る（中が見えるように） */}
-      <mesh position={[W + t / 2, low / 2, D / 2]} castShadow receiveShadow>
-        <boxGeometry args={[t, low, D]} />
+      <mesh position={[W + t / 2, low / 2, (D + B) / 2]} castShadow receiveShadow>
+        <boxGeometry args={[t, low, D - B]} />
         <meshStandardMaterial color={P.wall} />
       </mesh>
       {segs.map(([a, b]) => (
@@ -443,7 +444,7 @@ function Building({ game }: { game: GameState }) {
         </mesh>
       ))}
       {/* 社名の看板 */}
-      <mesh position={[W / 2, H - 0.7, 0.03]}>
+      <mesh position={[W / 2, H - 0.7, B + 0.03]}>
         <planeGeometry args={[sign.image.width / 60, sign.image.height / 60]} />
         <meshBasicMaterial map={sign} transparent />
       </mesh>
@@ -953,7 +954,11 @@ function TruckMesh({ id }: { id: string }) {
   const ref = useRef<THREE.Group>(null)
   const g0 = useGame.getState().game!
   const t0 = g0.trucks.find((x) => x.id === id)
-  const big = t0?.kind === 'inbound'
+  const size = t0?.size ?? (t0?.kind === 'inbound' ? '4t' : '2t')
+  const big = size === '4t' || size === '10t'
+  const color = t0?.carrier === 'hayate' ? '#0ea5e9' : t0?.carrier === 'koguma' ? '#f59e0b' : '#2563eb'
+  const name = t0?.carrier === 'hayate' ? 'ハヤテ運輸' : t0?.carrier === 'koguma' ? 'こぐま便' : ''
+  const sideTex = useMemo(() => (name ? labelTexture(name, color, 'rgba(255,255,255,0)', 64) : null), [name, color])
   const select = useGame((s) => s.select)
   useFrame(() => {
     const g = useGame.getState().game
@@ -964,9 +969,9 @@ function TruckMesh({ id }: { id: string }) {
     ref.current.position.set(p.x, 0, p.z)
     ref.current.rotation.y = p.rot
   })
-  const L = big ? 5.2 : 3.4
-  const Wd = big ? 2.0 : 1.6
-  const H = big ? 2.3 : 1.7
+  const L = { 軽バン: 2.6, '2t': 3.6, '4t': 5.2, '10t': 7.4 }[size]
+  const Wd = { 軽バン: 1.3, '2t': 1.6, '4t': 2.0, '10t': 2.3 }[size]
+  const H = { 軽バン: 1.2, '2t': 1.7, '4t': 2.3, '10t': 2.6 }[size]
   return (
     <group
       ref={ref}
@@ -979,15 +984,22 @@ function TruckMesh({ id }: { id: string }) {
       {/* 荷台（後ろ）と運転席（前）。前は +z 向き */}
       <mesh position={[0, H / 2 + 0.35, -0.4]} castShadow>
         <boxGeometry args={[Wd, H, L - 1.4]} />
-        <meshStandardMaterial color={big ? '#f8fafc' : '#e8f5e9'} roughness={0.6} />
+        <meshStandardMaterial color={big ? '#f8fafc' : '#fffdf7'} roughness={0.6} />
       </mesh>
       <mesh position={[0, H * 0.72 + 0.35, -0.4]}>
         <boxGeometry args={[Wd + 0.02, 0.25, L - 1.42]} />
-        <meshStandardMaterial color={big ? '#2563eb' : '#16a34a'} />
+        <meshStandardMaterial color={color} />
       </mesh>
+      {sideTex &&
+        [-1, 1].map((sx) => (
+          <mesh key={sx} position={[(sx * (Wd + 0.04)) / 2, H * 0.45 + 0.35, -0.4]} rotation-y={(sx * Math.PI) / 2}>
+            <planeGeometry args={[Math.min(L - 1.6, (sideTex.image.width / sideTex.image.height) * 0.5), 0.5]} />
+            <meshBasicMaterial map={sideTex} transparent />
+          </mesh>
+        ))}
       <mesh position={[0, 0.95, L / 2 - 0.55]} castShadow>
         <boxGeometry args={[Wd - 0.1, 1.3, 1.1]} />
-        <meshStandardMaterial color={big ? '#2563eb' : '#16a34a'} roughness={0.5} />
+        <meshStandardMaterial color={color} roughness={0.5} />
       </mesh>
       <mesh position={[0, 1.25, L / 2 + 0.01]}>
         <planeGeometry args={[Wd - 0.3, 0.45]} />

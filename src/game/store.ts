@@ -5,11 +5,21 @@ import type { Command, GameState } from '../sim/types'
 import { deserialize, serialize } from '../sim/save'
 import { cloudList, cloudLoad, cloudSave, currentLogin } from './cloud'
 
-export type Panel = 'sales' | 'build' | 'staff' | 'finance' | 'system' | 'wms' | null
+export type Panel = 'sales' | 'build' | 'staff' | 'finance' | 'system' | 'wms' | 'tech' | null
 export type Selection = { kind: 'rack' | 'worker' | 'truck' | 'table' | 'office' | 'dock' | 'outbound' | 'customer'; id: string } | null
 export type Placing = 'rack' | 'table' | null
 
+/** WMS の画面（docs/08 §7）。tab と、開いている物の id */
+export type ScreenTab = 'home' | 'inbound' | 'stock' | 'outbound' | 'work' | 'log' | 'links' | 'trace' | 'time'
+export type Screen = { tab: ScreenTab; ref?: string } | null
+
 type Store = {
+  screen: Screen
+  /** 裏側を見る（WMS が知らない本当のこと・書き換わった表を見せる） */
+  xray: boolean
+  openScreen: (tab: ScreenTab, ref?: string) => void
+  closeScreen: () => void
+  setXray: (v: boolean) => void
   game: GameState | null
   version: number
   /** 開いているパネル用のゆっくりした版番号（1 秒に 1 回＋操作のたび）。表や一覧の作り直しを減らす */
@@ -32,6 +42,11 @@ type Store = {
 }
 
 export const useGame = create<Store>((set, get) => ({
+  screen: null,
+  xray: false,
+  openScreen: (tab, ref) => set({ screen: { tab, ref } }),
+  closeScreen: () => set({ screen: null }),
+  setXray: (v) => set({ xray: v }),
   game: null,
   version: 0,
   slow: 0,
@@ -41,8 +56,8 @@ export const useGame = create<Store>((set, get) => ({
   placing: null,
   toast: null,
   newGame: () => set({ game: createGame((Date.now() % 2_147_483_647) | 0), speed: 1, panel: null, selection: null, placing: null }),
-  loadGame: (s) => set({ game: s, speed: 0, panel: null, selection: null, placing: null, version: get().version + 1 }),
-  quit: () => set({ game: null, panel: null, selection: null, placing: null }),
+  loadGame: (s) => set({ game: s, screen: null, speed: 0, panel: null, selection: null, placing: null, version: get().version + 1 }),
+  quit: () => set({ game: null, screen: null, panel: null, selection: null, placing: null }),
   command: (cmd) => {
     const g = get().game
     if (!g) return { ok: false, msg: 'ゲームが始まっていません' }

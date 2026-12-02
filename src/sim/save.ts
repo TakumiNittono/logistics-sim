@@ -81,4 +81,16 @@ export function migrate(s: GameState): void {
       if (c.rank >= config.career.aiRank) c.aiEra = true
     }
   }
+  if (s.version === 3) {
+    // v3 → v4：WMS の記録・現場の声・やる気・技術と時代（docs/08）
+    s.txlog ??= []
+    s.txSeq ??= 0
+    s.flows ??= {}
+    s.shipped ??= []
+    s.voices ??= []
+    s.tech ??= {}
+    s.era ??= 1
+    for (const w of s.staff) w.morale ??= 72
+    s.version = 4
+  }
 }

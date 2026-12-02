@@ -35,7 +35,7 @@ test('会社を設立して、最初の入金まで遊べる', async ({ page }) 
   await page.getByRole('button', { name: 'この内容で設立する' }).click()
   await page.getByRole('button', { name: '❚❚' }).click()
   await ack(page)
-  await expect(page.getByText('ひよこ物流株式会社・Stage 0')).toBeVisible()
+  await expect(page.getByText(/ひよこ物流株式会社・1年目・時代「創業」・Stage 0/)).toBeVisible()
 
   await menu(page, /建設・設備/).click()
   await page.getByRole('button', { name: 'おすすめどおり置く' }).click()

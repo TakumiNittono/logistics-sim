@@ -39,6 +39,7 @@ export function newWorker(s: GameState, kind: WorkerKind, name: string, activeFr
     firedT: null,
     scanner: false,
     pendingSales: false,
+    morale: 72,
   }
 }
 
@@ -234,7 +235,7 @@ export function payroll(s: GameState, monthStartT: number, monthEndT: number) {
   let social = 0
   let overtime = 0
   for (const w of s.staff) {
-    if (w.kind === 'founder') continue
+    if (w.kind === 'founder' || w.robot) continue
     const from = Math.max(w.hiredT, monthStartT)
     const to = Math.min(w.firedT ?? monthEndT, monthEndT)
     const d = Math.max(0, Math.round((to - from) / DAY))

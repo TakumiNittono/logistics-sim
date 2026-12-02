@@ -9,6 +9,7 @@ import { advise } from '../sim/advice'
 import { FundingView } from './Funding'
 import { cash, plForMonth } from '../sim/ledger'
 import { STAGE_NAMES } from '../sim/progress'
+import { ERAS, eraOf, yearsPlayed } from '../sim/tech'
 import { kpiView, wmsCompare } from '../sim/reports'
 import { quickSave, useGame, type Panel } from '../game/store'
 import { frame } from '../game/clock'
@@ -37,8 +38,14 @@ export function TopBar() {
         const s = useGame.getState()
         s.setSpeed(s.speed === 0 ? 1 : 0)
       }
+      if (e.key.toLowerCase() === 'w' && !e.metaKey && !e.ctrlKey) {
+        const s = useGame.getState()
+        if (s.screen) s.closeScreen()
+        else s.openScreen('home')
+        return
+      }
       const n = Number(e.key)
-      if (n >= 1 && n <= 4) setSpeed(speeds[n])
+      if (n >= 1 && n < speeds.length) setSpeed(speeds[n])
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -47,7 +54,7 @@ export function TopBar() {
     <div className="glass pointer-events-auto absolute left-3 right-3 top-3 z-20 flex items-center gap-4 rounded-2xl px-4 py-2 shadow-lg ring-1 ring-slate-200">
       <div className="min-w-[150px]">
         <div className="text-[11px] text-slate-500">
-          {g.company.name}・Stage {g.progress.stage} {STAGE_NAMES[g.progress.stage]}
+          {g.company.name}・{yearsPlayed(g) + 1}年目・時代「{ERAS[eraOf(g) - 1].name}」・Stage {g.progress.stage} {STAGE_NAMES[g.progress.stage]}
         </div>
         <div className="num text-lg font-black">
           {fmtDate(g.time)} <span className="text-sky-700">{fmtTime(g.time)}</span>
@@ -469,6 +476,7 @@ const MENU: { id: Exclude<Panel, null>; label: string; icon: string }[] = [
   { id: 'staff', label: '人材', icon: '👷' },
   { id: 'wms', label: 'WMS・業務', icon: '📦' },
   { id: 'finance', label: '財務', icon: '💴' },
+  { id: 'tech', label: '技術・時代', icon: '🚀' },
   { id: 'system', label: 'システム', icon: '⚙️' },
 ]
 
@@ -478,6 +486,7 @@ export function BottomMenu() {
   const g = useGame((s) => s.game)!
   useGame((s) => s.version)
   const prospects = g.customers.filter((c) => c.status === 'prospect').length
+  const voices = (g.voices ?? []).filter((v) => v.status === 'open').length
   return (
     <nav data-menu aria-label="メニュー" className="glass pointer-events-auto absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 gap-1 rounded-2xl p-1.5 shadow-lg ring-1 ring-slate-200">
       {MENU.map((m) => (
@@ -489,8 +498,17 @@ export function BottomMenu() {
           <span className="text-xl leading-none">{m.icon}</span>
           <span className="mt-0.5">{m.label}</span>
           {m.id === 'sales' && prospects > 0 && <span className="absolute right-3 top-1 rounded-full bg-rose-500 px-1.5 text-[10px] text-white">{prospects}</span>}
+          {m.id === 'staff' && voices > 0 && <span className="absolute right-3 top-1 rounded-full bg-amber-500 px-1.5 text-[10px] text-white" title="未解決の現場の声">💬{voices}</span>}
         </button>
       ))}
+      <button
+        onClick={() => useGame.getState().openScreen('home')}
+        className="relative flex w-28 flex-col items-center rounded-xl bg-[#1f3a5f] py-1.5 text-sm font-bold text-white transition hover:bg-[#2a4d7a]"
+        title="WMS の画面（事務所の PC）。入荷・在庫・出荷・履歴・つながり・追跡（W キー）"
+      >
+        <span className="text-xl leading-none">🖥️</span>
+        <span className="mt-0.5">WMS 画面</span>
+      </button>
     </nav>
   )
 }

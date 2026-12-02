@@ -12,18 +12,20 @@ import type { Customer, Settings } from '../sim/types'
 import { searchSeconds } from '../sim/work'
 import { skuCountInWarehouse, totalSlots, usedSlots } from '../sim/warehouse'
 import { currentLogin } from '../game/cloud'
+import { Voices } from './Voices'
 import { SLOTS, downloadSave, loadFrom, saveTo, slotInfo, useGame } from '../game/store'
 import { Btn, Section, Stat, Term, pct, yen } from './common'
 import { CompareTable } from './Hud'
 import { FinancePanel } from './Finance'
 import { WmsPanel } from './WmsPanel'
+import { TechPanel } from './TechPanel'
 
 export function Drawer() {
   const panel = useGame((s) => s.panel)
   const setPanel = useGame((s) => s.setPanel)
   useGame((s) => s.slow) // パネルは 1 秒に 1 回の更新で十分（最大限軽く）
   if (!panel) return null
-  const title = { sales: '営業', build: '建設・設備', staff: '人材', finance: '財務', system: 'システム', wms: 'WMS・業務（物の流れと記録）' }[panel]
+  const title = { sales: '営業', build: '建設・設備', staff: '人材', finance: '財務', system: 'システム', wms: 'WMS・業務（物の流れと記録）', tech: '技術・時代（25 年の地図）' }[panel]
   return (
     <div className="glass pointer-events-auto absolute bottom-[92px] left-1/2 z-20 flex max-h-[58vh] w-[min(1100px,94vw)] -translate-x-1/2 flex-col rounded-2xl shadow-2xl ring-1 ring-slate-200">
       <div className="flex items-center justify-between border-b border-slate-200 px-5 py-2.5">
@@ -39,6 +41,7 @@ export function Drawer() {
         {panel === 'finance' && <FinancePanel />}
         {panel === 'system' && <SystemPanel />}
         {panel === 'wms' && <WmsPanel />}
+        {panel === 'tech' && <TechPanel />}
       </div>
     </div>
   )
@@ -281,6 +284,20 @@ function BuildPanel() {
             借りる
           </Btn>
         </Item>
+        <Item
+          title="奥に増築（ラックの 2 列目）"
+          price={config.expansion.deposit}
+          desc={`横ではなく奥に広げる。今の縦の通路の先にラックをもう 1 列置ける（ラック ${g.layout.rackSpots.filter((x) => x.id.startsWith('R')).length}台分）。奥は出荷場から遠いので、歩く時間が増える。家賃が月 +${yen(config.expansion.rent)}（借り増し 1 回分として数える）。第2部から。`}
+          note={<>よく出る物は手前・あまり出ない物は奥（<Term k="ロケーション" />の考え方）</>}
+        >
+          {(g.layout.back ?? 0) < 0 ? (
+            <span className="text-sm font-bold text-emerald-700">増築済み</span>
+          ) : (
+            <Btn small disabled={!g.career.part2 || g.company.expansions >= maxExpansions(g)} onClick={() => command({ type: 'expandBack' }).ok && say('奥に増築しました。建設 → ラックで奥の場所に置けます')}>
+              増築する
+            </Btn>
+          )}
+        </Item>
         <Item title={E.labels.name} price={E.labels.price} desc="全部の棚に「A-3-2」のような番号を貼る。どこに何があるか記録でき、探す時間が大きく減る。貼る作業に時間がかかる。" note={<><Term k="ロケーション" />管理</>}>
           {g.company.labelsDone ? (
             <span className="text-sm font-bold text-emerald-700">導入済み</span>
@@ -333,6 +350,8 @@ function StaffPanel() {
   const S = config.staff
   const staff = g.staff.filter((w) => w.firedT === null)
   return (
+    <>
+    <Voices />
     <div className="grid grid-cols-[1fr_320px] gap-6">
       <Section title={`働いている人（${staff.length}人）`}>
         <table className="num w-full text-sm">
@@ -342,6 +361,7 @@ function StaffPanel() {
               <th>種類</th>
               <th>今</th>
               <th>能力</th>
+              <th title="やる気（0〜100）。未解決の声・残業で下がり、低いと遅くなりミスが増え、18 以下で辞めてしまう">やる気</th>
               <th className="text-right">今月の勤務</th>
               <th className="text-right">残業</th>
               <th></th>
@@ -359,6 +379,7 @@ function StaffPanel() {
                   {g.time < w.activeFromT ? `${fmtDate(w.activeFromT)}から` : w.state === 'busy' ? w.doing : STATE[w.state]}
                 </td>
                 <td>{(w.skill * 100).toFixed(0)}%</td>
+                <td className={(w.morale ?? 72) < 40 ? 'font-bold text-rose-600' : (w.morale ?? 72) >= 75 ? 'text-emerald-700' : ''}>{w.kind === 'founder' ? '−' : (w.morale ?? 72)}</td>
                 <td className="text-right">{w.hoursThisMonth.toFixed(0)}時間</td>
                 <td className="text-right">{w.overtimeThisMonth.toFixed(1)}時間</td>
                 <td className="text-right">
@@ -423,6 +444,7 @@ function StaffPanel() {
         <p className="text-xs text-slate-500">雇ってから {S.hireLeadDays} 営業日後に来ます。最初は慣れていないので作業が少し遅く、経験で速くなります。会社のランクが上がると、雇える人数が増えます（今 {maxStaff(g)}人まで）。</p>
       </div>
     </div>
+    </>
   )
 }
 

@@ -1,4 +1,6 @@
 /** 顧客（荷主）：見込み客の生成・見積・契約・満足度・補充の発注 */
+import { asnNo } from './codes'
+import { tx, wmsOn } from './trace'
 import { config, DAY, HOUR } from './config'
 import { addBusinessDays, dayIndex, nextBusinessDay, toDate } from './calendar'
 import { schedule } from './queue'
@@ -340,6 +342,11 @@ export function addInbound(s: GameState, c: Customer, lines: Inbound['lines'], a
   const ib: Inbound = { id: `ib${s.idSeq++}`, customerId: c.id, lines, arriveT, status: 'scheduled', initial }
   s.inbounds.push(ib)
   schedule(s, arriveT, 'inboundArrive', { id: ib.id })
+  const total = lines.reduce((a, l) => a + l.declared, 0)
+  tx(s, {
+    kind: 'asn', who: c.name, from: 'client', to: wmsOn(s) ? 'wms' : 'paper', ref: ib.id, table: '入荷予定', after: '予定',
+    text: wmsOn(s) ? `入荷予定データ（ASN）を受信 ${asnNo(ib.id)}：${lines.length}品目・${total}個` : `入荷予定の FAX を受け取った ${asnNo(ib.id)}：${lines.length}品目・${total}個`,
+  })
   return ib
 }
 

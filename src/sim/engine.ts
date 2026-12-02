@@ -21,10 +21,11 @@ import { emptyCareer, maxExpansions, maxStaff } from './career'
 import { hireTemp, returnArrive } from './part2'
 import { clockIn, fire, founder, hire, inquiry, leaveAll, lunchEnd, newWorker, salesReturn, shiftEnd, startSales } from './staff'
 import type { Command, GameEvent, GameState } from './types'
+import { buyTech, stopTech } from './tech'
 import { buildLayout, makeRack, rebuildLayout } from './warehouse'
 import { buyBoxes, complaint, dispatchWork, onStep, pickup } from './work'
 
-export const SAVE_VERSION = 3
+export const SAVE_VERSION = 4
 
 export function createGame(seed: number): GameState {
   const s: GameState = {
@@ -67,6 +68,13 @@ export function createGame(seed: number): GameState {
     fiscal: { startT: 0, year: 1 },
     stocktake: null,
     daily: {},
+    txlog: [],
+    txSeq: 0,
+    flows: {},
+    shipped: [],
+    voices: [],
+    tech: {},
+    era: 1,
     counters: { unitsIn: {}, unitsOut: {}, unitsRemoved: {}, shippedOrders: 0 },
     wms: emptyWms(),
     funding: emptyFunding(),
@@ -270,6 +278,18 @@ function apply(s: GameState, cmd: Command): Result {
       notify(s, `隣の区画を借り増ししました（家賃 +${x.rent.toLocaleString()}円/月）`, 'good')
       return ok
     }
+    case 'expandBack': {
+      const x = config.expansion
+      if ((s.layout.back ?? 0) < 0) return ng('もう奥に増築しました')
+      if (!s.career.part2) return ng('第2部（終わりのない経営）から増築できます')
+      if (s.company.expansions >= maxExpansions(s)) return ng(`今の会社のランクでは、これ以上は借りられません（${maxExpansions(s)}区画まで）`)
+      if (!canPay(s, x.deposit)) return ng('現金が足りません')
+      post(s, '奥の区画の敷金・保証金', [['deposit', x.deposit, 0], ['cash', 0, x.deposit]], { cf: 'investing', tag: '敷金' })
+      s.company.expansions++
+      s.layout = rebuildLayout({ ...s.layout, back: -1 }, s.layout.width)
+      notify(s, `奥に増築しました。ラックの 2 列目（B の場所）が置けます。奥は遠いので、よく出る商品は手前に置くのがコツ（家賃 +${x.rent.toLocaleString()}円/月）`, 'good')
+      return ok
+    }
     case 'goSales': {
       const f = founder(s)
       if (f.state === 'sales' || f.pendingSales) return ng('もう営業に出ています')
@@ -386,6 +406,22 @@ function apply(s: GameState, cmd: Command): Result {
       if (!canPay(s, t.fee)) return ng('現金が足りません')
       if (s.staff.filter((w) => w.firedT === null).length >= maxStaff(s)) return ng(`今の会社のランクでは、${maxStaff(s)}人までです`)
       hireTemp(s, cmd.days)
+      return ok
+    }
+    case 'buyTech': {
+      const why = buyTech(s, cmd.id)
+      return why ? ng(why) : ok
+    }
+    case 'stopTech': {
+      const why = stopTech(s, cmd.id)
+      return why ? ng(why) : ok
+    }
+    case 'hearVoice': {
+      const v = s.voices?.find((x) => x.id === cmd.id)
+      if (!v || v.heard) return ng('もう聞きました')
+      v.heard = true
+      const w = s.staff.find((x) => x.name === v.who && x.firedT === null)
+      if (w) w.morale = Math.min(100, (w.morale ?? 72) + 3)
       return ok
     }
     case 'ackCard': {

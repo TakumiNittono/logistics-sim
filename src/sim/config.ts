@@ -291,7 +291,7 @@ export const config = {
   time: {
     /** 1倍速で、実際の1秒がゲーム内の何秒か */
     secondsPerRealSecondAt1x: 60,
-    speeds: [0, 1, 2, 5, 10] as const,
+    speeds: [0, 1, 2, 5, 10, 30, 100] as const,
     /** 自動早送りの倍率（1倍速に対して）。誰も出勤していない時（夜・休日）と、勤務中の手待ち */
     skipMultiplier: 120,
     idleMultiplier: 6,

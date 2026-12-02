@@ -41,6 +41,8 @@ export type Spot = { id: string; pos: Vec2; used: boolean }
 export type Layout = {
   width: number
   depth: number
+  /** 奥の壁の z（0 ＝ 1 列だけ。奥に増築すると マイナス） */
+  back?: number
   mainAisleZ: number
   rackSpots: Spot[]
   tableSpots: Spot[]
@@ -141,7 +143,7 @@ export type Customer = {
   returnFee?: number
 }
 
-export type InboundLine = { skuId: string; cases: number; declared: number; actual: number; exp?: number }
+export type InboundLine = { skuId: string; cases: number; declared: number; actual: number; exp?: number; /** 検品で数えた数（WMS の検品数） */ inspected?: number }
 
 export type Inbound = {
   id: string
@@ -196,9 +198,64 @@ export type Order = {
   b2b?: boolean
   /** 欠品として数えた */
   bo?: boolean
+  /** 道のり（docs/08 §8） */
+  trail?: TrailStep[]
+  /** 送り状の追跡番号（梱包の時に決まる） */
+  tracking?: string
 }
 
 export type Parcel = { id: string; orderId: string; cell: number }
+
+/** つながっているシステム（docs/08 §7.3） */
+export type SysId = 'ec' | 'client' | 'wms' | 'handy' | 'pc' | 'printer' | 'carrier' | 'billing' | 'paper'
+
+/** 記録の種類（WMS の履歴＝トランザクション） */
+export type TxKind =
+  | 'order' | 'asn' | 'arrive' | 'inspect' | 'putaway' | 'alloc' | 'pick' | 'check' | 'pack' | 'label'
+  | 'ship' | 'count' | 'move' | 'return' | 'error' | 'invoice' | 'stock'
+
+export type CodeKind = 'ean13' | 'itf14' | 'code128' | 'gs1128'
+
+/** 記録 1 件。バーコード 1 回・データ 1 通ごと */
+export type Tx = {
+  id: number
+  t: number
+  kind: TxKind
+  /** 誰が（作業員の名前・システム） */
+  who: string
+  /** どこから → どこへ（データの流れ） */
+  from: SysId
+  to: SysId
+  text: string
+  /** 読んだバーコード */
+  code?: string
+  codeKind?: CodeKind
+  ok?: boolean
+  /** 何の記録か（注文・入荷予定・棚の id） */
+  ref?: string
+  /** 書き換わった表と、前 → 後 */
+  table?: string
+  before?: string
+  after?: string
+  /** 本当のこと（WMS は知らない。「裏側を見る」の時だけ出す） */
+  truth?: string
+}
+
+/** 注文の道のり（1 つの荷物を追いかける・docs/08 §8） */
+export type TrailStep = { t: number; kind: TxKind; who: string; text: string; loc?: string }
+
+/** 出荷した注文の控え（注文は 4 日で消すので、追跡用に小さく残す） */
+export type ShippedRecord = {
+  id: string
+  customerId: string
+  lines: OrderLine[]
+  tracking: string
+  carrier: string
+  shippedT: number
+  wrong: boolean
+  b2b?: boolean
+  trail: TrailStep[]
+}
 
 export type TaskType = 'inspect' | 'putaway' | 'pickpack' | 'stocktake' | 'labels' | 'master' | 'cycle' | 'relocate'
 
@@ -244,6 +301,28 @@ export type Step = {
 
 export type WorkerKind = 'founder' | 'fulltime' | 'parttime'
 
+/** 現場の声（docs/08 §10） */
+export type VoiceKey = 'walk' | 'search' | 'table' | 'mispick' | 'overtime' | 'mismatch' | 'late' | 'returns' | 'paperwork' | 'boxes' | 'quit' | 'robot'
+export type Voice = {
+  id: string
+  key: VoiceKey
+  t: number
+  who: string
+  text: string
+  /** 記録から分かった原因 */
+  cause: string
+  hints: string[]
+  status: 'open' | 'resolved'
+  first: number
+  now: number
+  on: number
+  off: number
+  weeks?: number
+  resolvedT?: number
+  /** プレイヤーが話を聞いた */
+  heard?: boolean
+}
+
 export type Move = { path: Vec2[]; t0: number; t1: number }
 
 export type Worker = {
@@ -278,6 +357,10 @@ export type Worker = {
   /** 派遣（期間限定）：この時刻を過ぎたら来なくなる。時給は高め */
   tempUntilT?: number
   pendingSales: boolean
+  /** やる気（0〜100）。docs/08 §10 */
+  morale?: number
+  /** 人型ロボット（給料なし・やる気は動かない） */
+  robot?: boolean
 }
 
 export type Truck = {
@@ -288,6 +371,14 @@ export type Truck = {
   leaveT: number
   /** 道路から入ってくる時間 */
   driveSec: number
+  /** 運送会社（集荷） */
+  carrier?: 'hayate' | 'koguma'
+  /** 車の大きさ */
+  size?: '軽バン' | '2t' | '4t' | '10t'
+  /** 扉の前で横に並ぶ位置（0 ＝ 正面） */
+  bay?: number
+  /** この車が運ぶ・運んできた個数（箱） */
+  load?: number
 }
 
 export type WorkRecord = {
@@ -361,6 +452,8 @@ export type Kpi = {
   b2bRejected?: number
   aiMiss?: number
   peakLate?: number
+  /** 待っていた時間（梱包台の空き待ちなど）。秒 */
+  waitSec?: number
 }
 
 export type WmsModuleId =
@@ -495,6 +588,10 @@ export type Command =
   | { type: 'setting'; key: keyof Settings; value: boolean }
   | { type: 'ackCard' }
   | { type: 'hireTemp'; days: number }
+  | { type: 'hearVoice'; id: string }
+  | { type: 'expandBack' }
+  | { type: 'buyTech'; id: import('./tech').TechId }
+  | { type: 'stopTech'; id: import('./tech').TechId }
 
 export type GameState = {
   version: number
@@ -551,6 +648,21 @@ export type GameState = {
   career: Career
   /** 1日1回だけ出す警告など */
   daily: Record<string, number>
+  /** WMS の履歴（新しいものを後ろへ。古いものは捨てる）。docs/08 §7 */
+  txlog: Tx[]
+  txSeq: number
+  /** 今日、システムの間で送ったデータの数（'ec>wms' など） */
+  flows: Record<string, number>
+  /** 出荷した注文の控え（追跡用） */
+  shipped: ShippedRecord[]
+  /** 現場の声 */
+  voices: Voice[]
+  /** 入れた技術と、入れた時刻（docs/08 §9） */
+  tech?: Partial<Record<import('./tech').TechId, number>>
+  /** 今の時代（1〜7） */
+  era?: number
+  /** 声を判定するための、先週月曜の記録 */
+  voiceBase?: { month: string; snap: unknown }
   /** 数の保存を確かめるための累計（入った数・出た数・引き取られた数） */
   counters: {
     unitsIn: Record<string, number>; unitsOut: Record<string, number>; unitsRemoved: Record<string, number>; shippedOrders: number
@@ -559,5 +671,7 @@ export type GameState = {
     archivedPickpack?: number
     /** 請求漏れで記録されなかった出荷作業の件数 */
     leakedPickpack?: number
+    /** お客さんにキャンセルされた注文（7 日たっても出せなかった） */
+    cancelledOrders?: number
   }
 }

@@ -14,6 +14,7 @@ const KEEP_LEDGER_DAYS = 400
 export function compact(s: GameState): void {
   compactLedger(s)
   dropOldProspects(s)
+  dropEndedSkus(s)
   s.inbounds = s.inbounds.filter((i) => i.status !== 'done' || s.time - i.arriveT < 30 * DAY)
 }
 
@@ -51,4 +52,23 @@ function dropOldProspects(s: GameState): void {
   const ids = new Set(gone.map((c) => c.id))
   for (const c of gone) for (const id of c.skuIds) delete s.skus[id]
   s.customers = s.customers.filter((c) => !ids.has(c.id))
+}
+
+/** 契約が終わって半年たった荷主の商品マスタを消す（棚・入荷場・注文・入荷予定に残っていない物だけ）。荷主の名前と請求の記録は残す */
+function dropEndedSkus(s: GameState): void {
+  const ended = s.customers.filter((c) => c.status === 'ended' && c.endT !== null && s.time - c.endT > 180 * DAY && c.skuIds.length > 0)
+  if (ended.length === 0) return
+  const used = new Set<string>()
+  for (const sl of Object.values(s.slots)) {
+    if (sl.skuId) used.add(sl.skuId)
+    if (sl.bookSkuId) used.add(sl.bookSkuId)
+  }
+  for (const l of s.staging) used.add(l.skuId)
+  for (const o of s.orders) for (const l of o.lines) used.add(l.skuId)
+  for (const ib of s.inbounds) for (const l of ib.lines) used.add(l.skuId)
+  for (const c of ended) {
+    const keep = c.skuIds.filter((id) => used.has(id))
+    for (const id of c.skuIds) if (!used.has(id)) delete s.skus[id]
+    c.skuIds = keep
+  }
 }

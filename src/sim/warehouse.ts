@@ -14,12 +14,17 @@ export const LEVELS = 4
 export const BAYS = 4
 export const LEVEL_Y = [0.12, 0.62, 1.12, 1.62]
 
-export function buildLayout(width: number): Layout {
+/** 奥に増築した時の奥の壁 */
+export const BACK_Z = -5.8
+
+export function buildLayout(width: number, deep = false): Layout {
   const nRacks = Math.floor((width - 8) / 2)
   const rackSpots: Spot[] = []
   for (let i = 0; i < nRacks; i++) {
     rackSpots.push({ id: `R${i + 1}`, pos: { x: 5 + 2 * i, z: RACK_Z0 + (BAY * BAYS) / 2 }, used: false })
   }
+  // 奥の 2 列目：同じ縦の通路の延長に並ぶ。遠いので歩く時間は長い（よく出る商品は手前に）
+  if (deep) for (let i = 0; i < nRacks; i++) rackSpots.push({ id: `B${i + 1}`, pos: { x: 5 + 2 * i, z: -0.2 - (BAY * BAYS) / 2 }, used: false })
   const tableSpots: Spot[] = [14, 15.8, 17.6].map((x, i) => ({ id: `T${i + 1}`, pos: { x, z: 10.6 }, used: false }))
   // 24m を超えた分は 16m ごとに梱包台の場所を 2 つ足す
   for (let extra = 24, n = tableSpots.length; extra + 16 <= width; extra += 16) {
@@ -28,6 +33,7 @@ export function buildLayout(width: number): Layout {
   return {
     width,
     depth: DEPTH,
+    back: deep ? BACK_Z : 0,
     mainAisleZ: MAIN_AISLE_Z,
     rackSpots,
     tableSpots,
@@ -43,7 +49,7 @@ export function buildLayout(width: number): Layout {
 
 /** 幅が変わった時（借り増し）に、使っている場所を引き継いで作り直す */
 export function rebuildLayout(old: Layout, width: number): Layout {
-  const l = buildLayout(width)
+  const l = buildLayout(width, (old.back ?? 0) < 0)
   for (const sp of l.rackSpots) sp.used = old.rackSpots.find((o) => o.id === sp.id)?.used ?? false
   for (const sp of l.tableSpots) sp.used = old.tableSpots.find((o) => o.id === sp.id)?.used ?? false
   return l

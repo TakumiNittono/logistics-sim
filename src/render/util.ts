@@ -74,7 +74,7 @@ export type Pose = { x: number; z: number; rot: number; visible: boolean }
 
 /** トラックの位置：道路を走ってきて、曲がって、後ろ向きに倉庫の扉へ。帰りは逆 */
 export function truckPose(s: GameState, t: Truck, now: number): Pose {
-  const doorX = t.kind === 'inbound' ? s.layout.dockDoorX : s.layout.outDoorX
+  const doorX = (t.kind === 'inbound' ? s.layout.dockDoorX : s.layout.outDoorX) + (t.bay ?? 0) * (t.kind === 'inbound' ? 2.8 : -2.8)
   const startX = t.kind === 'inbound' ? -22 : s.layout.width + 22
   const dir = Math.sign(doorX - startX)
   const drive = t.driveSec

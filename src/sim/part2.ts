@@ -75,7 +75,7 @@ export function endTemps(s: GameState): void {
 /** 集荷の時：この注文が戻ってくるかを決めて予約する（中身は実際に送った物） */
 export function maybeReturn(s: GameState, o: Order, c: Customer): void {
   if (!part2(s) || o.reship || o.b2b || !c.returnRate) return
-  if (!rng.chance(s, c.returnRate)) return
+  if (!rng.chance(s, c.returnRate + (s.tech?.prefetch ? 0.02 : 0))) return
   const lines = o.picked.map((p) => `${p.skuId}:${p.qty}`).join(',')
   if (!lines) return
   const at = s.time + rng.int(s, P.returns.daysMin, P.returns.daysMax) * DAY

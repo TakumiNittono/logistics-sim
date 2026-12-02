@@ -1,14 +1,22 @@
 /** 右側の詳細パネル（クリックした物の中身） */
+import { useState } from 'react'
 import { config } from '../sim/config'
 import { fmtTime } from '../sim/calendar'
+import { CARRIERS, asnNo, carrierOf, fmtTracking, locCode, orderNo, trackingNo } from '../sim/codes'
+import { pickupSec } from '../sim/flow'
 import { useGame } from '../game/store'
 import { Term, yen } from './common'
+import { Handy } from './wms/Handy'
+import { SlotCard } from './wms/WmsScreen'
 
 export function Detail() {
   const sel = useGame((s) => s.selection)
   const g = useGame((s) => s.game)!
   useGame((s) => s.version)
   const select = useGame((s) => s.select)
+  const xray = useGame((s) => s.xray)
+  const openScreen = useGame((s) => s.openScreen)
+  const [slotId, setSlotId] = useState<string | null>(null)
   if (!sel) return null
   let title = ''
   let body: React.ReactNode = null
@@ -31,8 +39,8 @@ export function Detail() {
               const sku = sl.skuId ? g.skus[sl.skuId] : null
               const diff = sl.book !== sl.actual || (sl.actual > 0 && sl.bookSkuId !== sl.skuId)
               return (
-                <div key={sl.id} className={`rounded-md p-1 text-[10px] leading-tight ring-1 ${sku ? 'bg-white ring-slate-200' : 'bg-slate-50 ring-slate-100'}`} title={sl.id}>
-                  <div className="font-bold text-slate-400">{sl.id}</div>
+                <button key={sl.id} onClick={() => setSlotId(sl.id === slotId ? null : sl.id)} className={`rounded-md p-1 text-left text-[10px] leading-tight ring-1 ${sl.id === slotId ? 'ring-2 ring-sky-500' : ''} ${sku ? 'bg-white ring-slate-200' : 'bg-slate-50 ring-slate-100'}`} title={locCode(g, sl)}>
+                  <div className="font-mono font-bold text-slate-400">{locCode(g, sl)}</div>
                   {sku ? (
                     <>
                       <div className="truncate font-bold" style={{ color: sku.color }}>
@@ -48,15 +56,23 @@ export function Detail() {
                   ) : (
                     <div className="text-slate-300">空き</div>
                   )}
-                </div>
+                </button>
               )
             }),
           )}
         </div>
         <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
           上が上の段。{known ? '棚番号があるので、どこに何があるか記録されています。' : '棚番号がないので、作業する人は「たしかこの辺」と探しています。'}
-          赤い字は <Term k="帳簿在庫">帳簿</Term>と実際がずれている区画（プレイヤーだけに見えています）。
+          赤い字は <Term k="帳簿在庫">帳簿</Term>と実際がずれている区画（プレイヤーだけに見えています）。区画をクリックすると、棚番と商品のバーコードが見られます。
         </p>
+        {slotId && r.slotIds.includes(slotId) && (
+          <div className="mt-3">
+            <SlotCard g={g} sl={g.slots[slotId]} xray={xray} />
+            <button className="mt-2 w-full rounded-lg bg-[#1f3a5f] py-1.5 text-xs font-bold text-white" onClick={() => openScreen('stock', slotId)}>
+              🖥️ WMS の在庫照会で開く
+            </button>
+          </div>
+        )}
       </>
     )
   } else if (sel.kind === 'worker') {
@@ -64,8 +80,13 @@ export function Detail() {
     if (!w) return null
     const task = g.tasks.find((t) => t.id === w.taskId)
     title = w.name
+    const last = [...(g.txlog ?? [])].reverse().find((t) => t.who === w.name)
     body = (
       <div className="space-y-1.5 text-sm">
+        <Handy s={g} w={w} last={last} />
+        <button className="w-full rounded-lg bg-[#1f3a5f] py-1.5 text-xs font-bold text-white" onClick={() => openScreen('work', w.id)}>
+          🖥️ WMS の作業進捗で開く
+        </button>
         <Row k="種類" v={{ founder: '社長', fulltime: '正社員', parttime: 'パート' }[w.kind]} />
         <Row k="今していること" v={w.doing} />
         <Row k="作業の進み" v={task ? `${w.stepIndex + 1} / ${w.steps.length} 手順（${fmtTime(w.stepEndT)} まで）` : '−'} />
@@ -85,15 +106,33 @@ export function Detail() {
     const t = g.trucks.find((x) => x.id === sel.id)
     if (!t) return null
     if (t.kind === 'carrier') {
-      title = '配送会社の集荷'
-      body = <div className="text-sm">毎日 17 時に、出荷場の荷物（今 {g.parcels.length} 個）を集めに来ます。配送は外の配送会社に頼んでいます。</div>
+      const cr = CARRIERS.find((c) => c.id === t.carrier) ?? CARRIERS[1]
+      const mine = g.parcels.map((p) => g.orders.find((o) => o.id === p.orderId)).filter((o): o is NonNullable<typeof o> => !!o && carrierOf(o).id === cr.id)
+      title = `${cr.name} の集荷（${t.size ?? '2t'}）`
+      body = (
+        <div className="space-y-1.5 text-sm">
+          <p>
+            毎日 {fmtTime(Math.floor(g.time / 86400) * 86400 + pickupSec(g, Math.floor(g.time / 86400)))} に集荷。運送会社ごとに車が来て、自分の会社の送り状が貼られた荷物だけを積みます。
+            {cr.id === 'hayate' ? '法人（店舗・卸）向けの重い出荷はハヤテ運輸。' : '個人向けの小さい荷物はこぐま便とハヤテで分けています。'}
+          </p>
+          <Row k="この車が積む荷物" v={`${mine.length} 個`} />
+          <Row k="車の大きさ" v={`${t.size}（荷物の量で決まる。多い日は大きい車）`} />
+          {mine.slice(0, 5).map((o) => (
+            <div key={o.id} className="font-mono text-xs text-slate-600">
+              {orderNo(o.id)} → 追跡 {fmtTracking(trackingNo(o))}
+            </div>
+          ))}
+          <p className="text-xs text-slate-500">集荷の時刻を過ぎて梱包が終わった荷物は、翌日の便になります（当日出荷率が下がる）。</p>
+        </div>
+      )
     } else {
       const ib = g.inbounds.find((x) => x.id === t.inboundId)
       const c = g.customers.find((x) => x.id === ib?.customerId)
       title = '入荷トラック'
       body = (
         <div className="text-sm">
-          {c?.name} の商品 {ib?.lines.reduce((a, l) => a + l.cases, 0)} 箱（{ib?.lines.length} 種類）。{ib?.initial ? '最初の入荷です。' : '補充の入荷です。'}
+          {t.size} トラック。{c?.name} の商品 {ib?.lines.reduce((a, l) => a + l.cases, 0)} 箱（{ib?.lines.length} 種類）。{ib?.initial ? '最初の入荷です。' : '補充の入荷です。'}
+          {ib && <div className="mt-1 font-mono text-xs text-slate-500">入荷予定（ASN）：{asnNo(ib.id)}・荷下ろしは 1 箱 約 8 秒</div>}
         </div>
       )
     }

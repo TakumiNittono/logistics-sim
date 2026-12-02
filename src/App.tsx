@@ -7,6 +7,7 @@ import { Advisor, BottomMenu, Bankrupt, CardModal, ClearScreen, Notifications, O
 import { Detail } from './ui/Detail'
 import { Drawer } from './ui/Panels'
 import { Setup, Title } from './ui/Title'
+import { WmsScreen } from './ui/wms/WmsScreen'
 
 export default function App() {
   const game = useGame((s) => s.game)
@@ -18,7 +19,8 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         const s = useGame.getState()
-        if (s.placing) s.setPlacing(null)
+        if (s.screen) s.closeScreen()
+        else if (s.placing) s.setPlacing(null)
         else if (s.panel) s.setPanel(null)
         else s.select(null)
       }
@@ -61,6 +63,7 @@ export default function App() {
             <ShortageModal />
             <Bankrupt />
             {cleared && !clearSeen && <ClearScreen onClose={() => setClearSeen(true)} />}
+            <WmsScreen />
           </div>
           <AwayNote />
         </>

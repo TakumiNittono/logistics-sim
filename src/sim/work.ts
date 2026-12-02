@@ -18,6 +18,16 @@ import { finishStocktake } from './stocktake'
 import { addEffect, cycleCountRack, has, masterSeconds, onMasterDone, scanOn, W } from './wms'
 import { b2bPaperSec, checkShippedExpiry, inspectReturn, maybeReturn, mergeExp, returnInspectSec, shippable, takeExp } from './part2'
 import { amrAvailable, amrWrongShelf, relocate } from './ai'
+import { asnNo, carrierOf, fmtTracking, itfOf, janOf, locCode, orderNo } from './codes'
+import { issueLabel, keepShipped, trail, tx, wmsOn } from './trace'
+import { moraleErrorMult, moraleSpeed } from './voices'
+import { asrsRack, techWorks } from './tech'
+import { pickupSec } from './flow'
+
+/** 記録の送り元（ハンディか紙か）と送り先（WMS か紙の在庫表か） */
+function dev(s: GameState, w: Worker) {
+  return { from: w.scanner ? ('handy' as const) : ('paper' as const), to: wmsOn(s) ? ('wms' as const) : ('paper' as const) }
+}
 
 const O = config.operations
 
@@ -42,7 +52,7 @@ export function searchSeconds(s: GameState, m: Mode): number {
 }
 
 function dur(w: Worker, sec: number): number {
-  return Math.max(1, Math.round(sec / w.skill))
+  return Math.max(1, Math.round(sec / (w.skill * moraleSpeed(w))))
 }
 
 // ───────────── 割り当て ─────────────
@@ -95,7 +105,7 @@ function waitingOrders(s: GameState): Order[] {
 
 function findJob(s: GameState, w: Worker, orders: Order[]): Task | null {
   const today = dayIndex(s.time)
-  const beforePickup = secOfDay(s.time) < O.pickup
+  const beforePickup = secOfDay(s.time) < pickupSec(s, today)
   const urgent = orders.filter((o) => o.dueDay <= today && beforePickup)
 
   // 1. 今日の集荷に乗せる注文
@@ -150,7 +160,11 @@ function startTask(s: GameState, w: Worker, task: Task): void {
   const scannersInUse = s.staff.filter((x) => x.scanner && x.state === 'busy').length
   w.scanner = s.company.wms === 'active' && scannersInUse < s.company.handhelds
   const steps = buildSteps(s, w, task)
-  if (!steps) return
+  if (!steps) {
+    // 配置替えの指示が古くなった（移す先が埋まった・移す物を取り出し中）→ 捨てて、次の仕事を探せるようにする
+    if (task.type === 'relocate') s.tasks = s.tasks.filter((t) => t !== task)
+    return
+  }
   task.status = 'active'
   task.assignee = w.id
   if (!s.tasks.includes(task)) s.tasks.push(task)
@@ -205,7 +219,7 @@ function addWorkSec(s: GameState, st: Step): void {
     case 'pack': k.pack += st.dur; break
     case 'inspect': k.inspect += st.dur; break
     case 'take': case 'put': k.putaway += st.dur; break
-    case 'wait': break
+    case 'wait': s.kpi.waitSec = (s.kpi.waitSec ?? 0) + st.dur; break
     default: k.other += st.dur
   }
 }
@@ -443,6 +457,15 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
   if (ok.length === 0) return null
   task.orderIds = ok.map((o) => o.id)
   for (const o of ok) o.status = 'picking'
+  for (const o of ok) {
+    const where = visits.filter((v) => v.order === o).map((v) => `${locCode(s, v.slot)}×${v.qty}`).join('・')
+    tx(s, {
+      kind: 'alloc', who: wmsOn(s) ? 'WMS' : '事務所', from: wmsOn(s) ? 'wms' : 'paper', to: w.scanner ? 'handy' : 'paper', ref: o.id,
+      table: '受注（状態）', before: '受注', after: '引当済・ピッキング中',
+      text: `${orderNo(o.id)} を引当（${where}）→ ${w.scanner ? `${w.name}さんのハンディへ指示` : `${w.name}さんに紙のピッキングリスト`}${ok.length > 1 ? `（${ok.length}件まとめ取り）` : ''}`,
+    })
+    trail(o, s.time, 'alloc', w.name, `引当：${where}${ok.length > 1 ? `（${ok.length}件まとめ取り）` : ''}`)
+  }
   for (const v of visits) v.slot.outgoing += v.qty
   const tableIn = { x: s.tables[0].pos.x, z: MAIN_AISLE_Z }
   if (has(s, 'pickRoute')) {
@@ -483,6 +506,12 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
   const search = searchSeconds(s, m)
   if (s.company.wms === 'active') addEffect(s, 'core', (searchSeconds(s, baseMode(s)) - search) * visits.length)
   for (const v of visits) {
+    if (asrsRack(s, v.slot.rackId)) {
+      // 自動倉庫：棚が人の前（出口）まで来る。歩く・探すがほぼいらない
+      steps.push({ kind: 'search', dur: dur(w, 25), label: `自動倉庫が ${locCode(s, v.slot)} の箱を出口まで運んでくる` })
+      steps.push({ kind: 'pick', dur: dur(w, O.pickPerLine + O.pickPerUnit * v.qty), label: `自動倉庫の出口で取る（${s.skus[v.skuId].name} ×${v.qty}）`, slotId: v.slot.id, qty: v.qty, orderId: v.order.id, skuId: v.skuId })
+      continue
+    }
     const wk = walk(pos, v.slot.access, w, robot ? `ピッキングへ（${v.slot.id}・ロボットと一緒）` : `ピッキングへ（${v.slot.id}）`)
     if (robot) {
       const d = Math.max(1, Math.round(wk.dur * cut))
@@ -551,8 +580,12 @@ function claimTable(s: GameState, w: Worker): void {
       orderId: o.id,
     })
   }
-  steps.push(walk(front, s.layout.outbound, w, '出荷場へ'))
-  steps.push({ kind: 'drop', dur: dur(w, 8 * Math.max(1, steps.length - 2)), label: '出荷場に置く' })
+  if (techWorks(s, 'conveyor')) {
+    steps.push({ kind: 'drop', dur: dur(w, 6 * Math.max(1, steps.length - 1)), label: 'コンベアに乗せる（出荷場まで流れていく）' })
+  } else {
+    steps.push(walk(front, s.layout.outbound, w, s.tech?.conveyor ? '出荷場へ（今日はコンベアの点検日）' : '出荷場へ'))
+    steps.push({ kind: 'drop', dur: dur(w, 8 * Math.max(1, steps.length - 2)), label: '出荷場に置く' })
+  }
   w.steps.splice(w.stepIndex + 1, 0, ...steps)
 }
 
@@ -586,6 +619,10 @@ export function releaseBackorders(s: GameState, skuId: string): void {
 }
 
 function errorRate(s: GameState, w: Worker, kind: 'count' | 'pick' | 'forget', withoutWms = false): number {
+  return baseErrorRate(s, w, kind, withoutWms) * moraleErrorMult(w)
+}
+
+function baseErrorRate(s: GameState, w: Worker, kind: 'count' | 'pick' | 'forget', withoutWms = false): number {
   const e = config.errors
   const core = s.company.wms === 'active' && !withoutWms
   if (kind === 'count') return !withoutWms && scanOn(s, w, 'inboundScan') ? e.countPerCase.wms : e.countPerCase.analog
@@ -619,10 +656,21 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
       lot.book = counted
       lot.state = 'checked'
       s.kpi.unitsInspected += lot.actual
+      {
+        const scan = scanOn(s, w, 'inboundScan')
+        tx(s, {
+          kind: 'inspect', who: w.name, ...dev(s, w), ref: lot.inboundId, ok: true,
+          code: scan ? itfOf(sku.id) : undefined, codeKind: scan ? 'itf14' : undefined,
+          table: '入荷予定（検品数）', before: '0', after: `${counted}個`,
+          text: scan ? `${asnNo(lot.inboundId)}：ケースのバーコードを読んで検品 ${sku.name} ${lot.cases}箱 → ${counted}個` : `${asnNo(lot.inboundId)}：目で数えて伝票に記入 ${sku.name} ${lot.cases}箱 → ${counted}個`,
+          truth: counted !== lot.actual ? `数え間違い：実物は ${lot.actual}個（${counted - lot.actual > 0 ? '+' : ''}${counted - lot.actual}）` : undefined,
+        })
+      }
       const c = s.customers.find((x) => x.id === lot.customerId)!
       record(s, c.id, 'inbound', counted, counted * c.prices.inboundPerUnit)
       const ib = s.inbounds.find((x) => x.id === lot.inboundId)
       const line = ib?.lines.find((l) => l.skuId === lot.skuId)
+      if (line) line.inspected = (line.inspected ?? 0) + counted
       if (line && line.actual < line.declared && counted === lot.actual && once(s, `short:${ib!.id}:${lot.skuId}`, 0))
         notify(s, `検品で数量不足を発見：${sku.name}（伝票 ${line.declared}個 → 実際 ${line.actual}個）。顧客に報告しました`, 'info')
       card(s, 'firstInbound')
@@ -645,6 +693,7 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
     }
     case 'put': {
       const sl = s.slots[st.slotId!]
+      const bookBefore = sl.book
       mergeExp(sl, st.exp, st.qty!)
       sl.actual += st.qty!
       sl.incoming -= st.qty!
@@ -654,6 +703,17 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
         sl.bookSkuId = st.skuId!
       } else if (sl.bookSkuId === null) sl.bookSkuId = st.skuId!
       w.carrying = Math.max(0, w.carrying - Math.ceil(st.qty! / s.skus[st.skuId!].unitsPerCase))
+      {
+        const loc = locCode(s, sl)
+        const sku = s.skus[st.skuId!]
+        tx(s, {
+          kind: 'putaway', who: w.name, ...dev(s, w), ref: sl.id, ok: true,
+          code: w.scanner ? loc : undefined, codeKind: w.scanner ? 'code128' : undefined,
+          table: `在庫（${loc}）`, before: `${bookBefore}個`, after: `${sl.book}個`,
+          text: w.scanner ? `棚番 ${loc} と商品 ${janOf(sku.id)} を読んで棚入れ：${sku.name} ${st.qty}個` : `棚 ${loc} に入れて在庫表に記入：${sku.name} ${st.qty}個`,
+          truth: sl.book - bookBefore !== st.qty ? `帳簿は +${sl.book - bookBefore}個、実物は +${st.qty}個（${sl.book - bookBefore === 0 ? '書き忘れ' : '検品の数え間違いがそのまま'}）` : undefined,
+        })
+      }
       releaseBackorders(s, st.skuId!)
       return
     }
@@ -669,6 +729,7 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
         if (!o || o.status !== 'picking') continue
         o.status = 'packed'
         s.parcels.push({ id: `p${s.idSeq++}`, orderId: o.id, cell: s.parcels.length })
+        trail(o, s.time, 'pack', w.name, '出荷場に置いた（集荷待ち）')
       }
       w.carrying = 0
       const table = s.tables.find((t) => t.id === task?.tableId)
@@ -724,6 +785,12 @@ function pickEffect(s: GameState, w: Worker, st: Step): void {
       o.picked.push({ skuId: wrongSku, qty: need, slotId: wrong.id, exp: wrongExp })
       o.wrong = true
       w.carrying++
+      tx(s, {
+        kind: 'pick', who: w.name, ...dev(s, w), ref: o.id, ok: true, table: `在庫（${locCode(s, sl)}）`, before: `${sl.book + need}個`, after: `${sl.book}個`,
+        text: `${orderNo(o.id)}：${locCode(s, sl)} から ${s.skus[st.skuId!].name} ×${need} を取った（つもり）`,
+        truth: `取り間違い：実際は隣の ${s.skus[wrongSku].name}（${locCode(s, wrong)}）を取った`,
+      })
+      trail(o, s.time, 'pick', w.name, `ピッキング ${s.skus[st.skuId!].name} ×${need}（実は取り間違い）`, locCode(s, sl))
       return
     }
   }
@@ -732,7 +799,17 @@ function pickEffect(s: GameState, w: Worker, st: Step): void {
   sl.actual -= take
   if (take > 0) o.picked.push({ skuId: st.skuId!, qty: take, slotId: sl.id, exp: takenExp })
   if (take === need) {
+    const before = sl.book
     if (!forgot(s, w)) sl.book -= need
+    const loc = locCode(s, sl)
+    const scan = scanOn(s, w, 'pickScan')
+    tx(s, {
+      kind: 'pick', who: w.name, ...dev(s, w), ref: o.id, ok: true, code: scan ? janOf(st.skuId!) : undefined, codeKind: scan ? 'ean13' : undefined,
+      table: `在庫（${loc}）`, before: `${before}個`, after: `${sl.book}個`,
+      text: scan ? `${orderNo(o.id)}：棚 ${loc} → 商品 ${janOf(st.skuId!)} を読んで照合 OK ×${need}` : `${orderNo(o.id)}：棚 ${loc} から ${s.skus[st.skuId!].name} ×${need} を取ってリストにチェック`,
+      truth: before === sl.book ? '在庫表への書き忘れ（帳簿が減っていない）' : undefined,
+    })
+    trail(o, s.time, 'pick', w.name, `ピッキング ${s.skus[st.skuId!].name} ×${need}${scan ? '（バーコード照合）' : ''}`, loc)
     freeIfEmpty(sl)
     w.carrying++
     return
@@ -784,6 +861,21 @@ function packEffect(s: GameState, w: Worker, st: Step): void {
   const o = s.orders.find((x) => x.id === st.orderId)
   if (!o || o.status !== 'picking') return
   s.company.boxes = Math.max(0, s.company.boxes - 1)
+  const scanned = scanOn(s, w, 'shipScan')
+  const tr = issueLabel(o)
+  const auto = has(s, 'shipLabel')
+  tx(s, {
+    kind: 'check', who: w.name, ...dev(s, w), ref: o.id, ok: true, code: scanned ? janOf(o.picked[0]?.skuId ?? o.lines[0].skuId) : undefined, codeKind: scanned ? 'ean13' : undefined,
+    table: '受注（状態）', before: 'ピッキング中', after: '検品済',
+    text: scanned ? `${orderNo(o.id)}：出荷検品（商品のバーコードと注文を照合）` : `${orderNo(o.id)}：出荷検品（目で確認）`,
+    truth: o.wrong ? '取り間違いが混ざっている' : undefined,
+  })
+  tx(s, {
+    kind: 'label', who: auto ? 'WMS' : w.name, from: auto ? 'wms' : 'paper', to: auto ? 'printer' : 'paper', ref: o.id, code: tr, codeKind: 'code128',
+    table: '出荷（追跡番号）', after: fmtTracking(tr),
+    text: auto ? `${carrierOf(o).name} の送り状を自動印刷 ${fmtTracking(tr)}` : `${carrierOf(o).name} の送り状を手書き ${fmtTracking(tr)}`,
+  })
+  trail(o, s.time, 'pack', w.name, `検品（${scanned ? 'バーコード' : '目視'}）・梱包・送り状 ${fmtTracking(tr)}（${carrierOf(o).name}）`)
   if (!o.wrong) return
   const scan = scanOn(s, w, 'shipScan')
   const catchP = scan ? config.errors.shipCheckCatch.wms : config.errors.shipCheckCatch.analog
@@ -791,6 +883,8 @@ function packEffect(s: GameState, w: Worker, st: Step): void {
   if (!rng.chance(s, catchP)) return
   // 出荷前の検品で気づいた → 間違えた物を戻して正しい物を取り直す
   s.kpi.caughtAtCheck++
+  tx(s, { kind: 'error', who: w.name, ...dev(s, w), ref: o.id, ok: false, text: `${orderNo(o.id)}：出荷検品で取り間違いを発見 → 取り直し${scan ? '（ハンディが「ブブー」）' : '（目で気づいた）'}` })
+  trail(o, s.time, 'error', w.name, '出荷検品で取り間違いを発見 → 棚に戻して取り直し')
   const table = s.tables.find((t) => t.busyBy === w.id)
   const tablePos = table ? tableFront(table) : w.pos
   const fix: Step[] = []
@@ -823,6 +917,8 @@ function packEffect(s: GameState, w: Worker, st: Step): void {
 function countRack(s: GameState, task: Task): void {
   const rack = s.racks.find((r) => r.id === task.rackId)
   if (!rack || !s.stocktake) return
+  const diff = rack.slotIds.filter((id) => s.slots[id].book !== s.slots[id].actual).length
+  tx(s, { kind: 'count', who: '棚卸', from: 'paper', to: wmsOn(s) ? 'wms' : 'paper', ref: rack.id, ok: diff === 0, table: `在庫（列 ${rack.code}）`, text: `棚卸：列 ${rack.code} の ${rack.slotIds.length}区画を数えた。帳簿と違った区画 ${diff}` })
   for (const id of rack.slotIds) {
     const sl = s.slots[id]
     if (sl.bookSkuId) s.stocktake.diffs[sl.bookSkuId] = (s.stocktake.diffs[sl.bookSkuId] ?? 0) + sl.book
@@ -851,7 +947,7 @@ export function pickup(s: GameState): void {
     c.stats.shipped++
     if (!o.reship) {
       const extra = Math.max(0, units - 1)
-      record(s, c.id, 'pickpack', 1, c.prices.pickPackPerOrder + extra * c.prices.extraUnit)
+      record(s, c.id, 'pickpack', 1, c.prices.pickPackPerOrder + extra * c.prices.extraUnit + (techWorks(s, 'drone') && !o.b2b ? 150 : 0))
     }
     const day = (byCustomer[c.id] ??= { n: 0, late: 0 })
     day.n++
@@ -869,6 +965,14 @@ export function pickup(s: GameState): void {
     }
     checkShippedExpiry(s, o, c)
     maybeReturn(s, o, c)
+    const tr = issueLabel(o)
+    tx(s, {
+      kind: 'ship', who: carrierOf(o).name, from: wmsOn(s) ? 'wms' : 'paper', to: 'carrier', ref: o.id, ok: true, code: tr, codeKind: 'code128',
+      table: '受注（状態）', before: '梱包済', after: '出荷済',
+      text: wmsOn(s) ? `${orderNo(o.id)} 出荷確定 → ${carrierOf(o).name} へ出荷データを送信（${fmtTracking(tr)}）` : `${orderNo(o.id)} 集荷。控えを紙で保管（${fmtTracking(tr)}）`,
+    })
+    trail(o, s.time, 'ship', carrierOf(o).name, `${carrierOf(o).name} が集荷（${fmtTracking(tr)}）${o.dueDay >= today ? '' : '・締めに遅れた'}`)
+    keepShipped(s, o)
     n++
   }
   s.parcels = []
@@ -895,13 +999,17 @@ export function complaint(s: GameState, orderId: string): void {
   c.stats.misShip++
   c.monthMisShip++
   s.progress.incidents++
-  changeSatisfaction(c, config.customers.satisfaction.misShip)
+  changeSatisfaction(c, config.customers.satisfaction.misShip * (techWorks(s, 'aiCall') ? 0.5 : 1))
   post(s, `${c.name}：誤出荷の再発送費`, [['expMisship', config.operations.reshipCost, 0], ['cash', 0, config.operations.reshipCost]], { tag: '誤出荷の対応' })
   const today = dayIndex(s.time)
   s.orders.push({
     id: `o${s.idSeq++}`, customerId: c.id, lines: o.lines.map((l) => ({ ...l })), receivedT: s.time,
     dueDay: nextBusinessDay(today), status: 'waiting', picked: [], wrong: false, reship: true, shippedT: null,
+    trail: [{ t: s.time, kind: 'order', who: c.name, text: `誤出荷の再発送（元の注文 ${orderNo(o.id)}）` }],
   })
   notify(s, `${c.name} から「頼んだ物と違う商品が届いた」とクレーム。無料で再発送します（満足度 ${Math.round(c.satisfaction)}）`, 'bad')
+  tx(s, { kind: 'error', who: c.name, from: 'client', to: wmsOn(s) ? 'wms' : 'paper', ref: o.id, ok: false, text: `誤出荷のクレーム：${orderNo(o.id)}（${o.tracking ? fmtTracking(o.tracking) : ''}）→ 無料で再発送` })
+  const rec = s.shipped?.find((x) => x.id === o.id)
+  if (rec) rec.trail.push({ t: s.time, kind: 'error', who: c.name, text: 'お客さんから「違う商品が届いた」とクレーム' })
   card(s, 'misship')
 }
