@@ -11,11 +11,11 @@ let raf = 0
 let autoFailed = false
 
 /** 自動保存。遊びは止めず、失敗した時だけ 1 回知らせる */
-function autoSave() {
+function autoSave(force = false) {
   const st = useGame.getState()
   const g = st.game
   if (!g || g.phase !== 'running') return
-  saveTo('auto', g).then(
+  saveTo('auto', g, { force }).then(
     () => {
       autoFailed = false
     },
@@ -26,12 +26,7 @@ function autoSave() {
   )
 }
 
-// タブを切り替えた・閉じかけた時も自動保存しておく
-if (typeof document !== 'undefined') {
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') autoSave()
-  })
-}
+// タブを切り替えた・閉じかけた・別のアプリに移った時も自動保存する（下の setAway）
 
 // 開発中にファイルを直すと時計が二重に回って重くなるので、古い時計を止める。動いていたら新しい時計で続ける
 if (import.meta.hot) {
@@ -45,16 +40,30 @@ if (import.meta.hot) {
 let last = 0
 let lastUi = 0
 let lastDay = -1
-/** 3D が補間に使う：直近で進めた時刻 */
-export const frame = { simTime: 0, skipping: false }
+/** 3D が補間に使う：直近で進めた時刻。invalidate は 3D に「1 枚描いて」と頼む関数（3D 側が入れる） */
+export const frame = { simTime: 0, skipping: false, invalidate: null as null | (() => void) }
+
+/*
+ * 他の作業を重くしない（ADR-0022）：
+ *  - 計算と 3D の描き直しは 1 秒に最大 30 回（画面が 120Hz でも 30 回）
+ *  - 3D は「頼まれた時だけ描く」。時間が進んだ時・カメラを動かした時だけ
+ *  - Chrome から目を離したら（別のアプリ・別のタブ・最小化）時計ごと止める。戻ると続きから
+ */
+const FRAME_MS = 1000 / 30
+let lastWork = 0
+/** いま遊んでいる窓が前に出ているか。画面に出す「止まっています」の表示にも使う */
+export const focus = { away: false }
 
 function tick(now: number) {
   raf = requestAnimationFrame(tick)
+  if (now - lastWork < FRAME_MS - 1) return
+  lastWork = now
   const dt = Math.min(0.1, (now - last) / 1000)
   last = now
   const st = useGame.getState()
   const g = st.game
   if (!g) return
+  const before = g.time
   const blocked = g.phase !== 'running' || (g.settings.pauseOnCard && g.progress.cardQueue.length > 0)
   frame.skipping = false
   if (!blocked && st.speed > 0) {
@@ -68,6 +77,7 @@ function tick(now: number) {
     advanceTo(g, Math.floor(target), 4000)
   }
   frame.simTime = g.time
+  if (g.time !== before) frame.invalidate?.()
   const day = dayIndex(g.time)
   if (day !== lastDay) {
     if (lastDay !== -1 && g.phase === 'running') {
@@ -82,9 +92,34 @@ function tick(now: number) {
 }
 
 export function startClock() {
-  if (raf) return
+  if (raf || focus.away) return
   last = performance.now()
+  lastWork = 0
   raf = requestAnimationFrame(tick)
+}
+
+/** 窓から離れた・戻った。離れたら時計を止めて保存、戻ったら続きから */
+function setAway(away: boolean) {
+  if (focus.away === away) return
+  focus.away = away
+  if (away) {
+    autoSave(true)
+    stopClock()
+  } else {
+    startClock()
+    frame.invalidate?.()
+  }
+  useGame.getState().bump()
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('blur', () => setAway(true))
+  window.addEventListener('focus', () => setAway(false))
+  window.addEventListener('pageshow', () => setAway(document.visibilityState === 'hidden'))
+  document.addEventListener('visibilitychange', () => setAway(document.visibilityState === 'hidden'))
+  // 窓の上でマウスを押した・キーを押した＝戻ってきた（focus が来ない時の保険）
+  window.addEventListener('pointerdown', () => setAway(false), true)
+  window.addEventListener('keydown', () => setAway(false), true)
 }
 
 export function stopClock() {

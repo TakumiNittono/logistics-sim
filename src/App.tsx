@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { startClock } from './game/clock'
+import { focus, startClock } from './game/clock'
 import { advanceTo } from './sim/engine'
 import { useGame } from './game/store'
 import { GameCanvas } from './render/Scene'
@@ -62,9 +62,21 @@ export default function App() {
             <Bankrupt />
             {cleared && !clearSeen && <ClearScreen onClose={() => setClearSeen(true)} />}
           </div>
+          <AwayNote />
         </>
       )}
       <Toast />
+    </div>
+  )
+}
+
+/** ほかのアプリを使っている間は止めている（パソコン全体を重くしないため）。戻れば続きから */
+function AwayNote() {
+  useGame((s) => s.version)
+  if (!focus.away) return null
+  return (
+    <div className="pointer-events-none absolute inset-x-0 top-16 flex justify-center">
+      <div className="rounded-full bg-slate-800/85 px-4 py-1.5 text-sm text-white shadow">一時停止中：ほかのアプリを使っている間は止まります（クリックで再開）</div>
     </div>
   )
 }

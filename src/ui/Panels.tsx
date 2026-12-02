@@ -11,6 +11,7 @@ import { deserialize } from '../sim/save'
 import type { Customer, Settings } from '../sim/types'
 import { searchSeconds } from '../sim/work'
 import { skuCountInWarehouse, totalSlots, usedSlots } from '../sim/warehouse'
+import { currentLogin } from '../game/cloud'
 import { SLOTS, downloadSave, loadFrom, saveTo, slotInfo, useGame } from '../game/store'
 import { Btn, Section, Stat, Term, pct, yen } from './common'
 import { CompareTable } from './Hud'
@@ -517,6 +518,7 @@ function SystemPanel() {
       )}
       {tab === 'save' && (
         <div className="flex flex-col gap-2">
+          <p className="text-xs text-slate-500">{currentLogin() ? `ID ${currentLogin()!.id}：クラウドに保存します。どのパソコンからでも、ID と パスワードで続きができます（自動保存は 2 分に 1 回クラウドへ。このパソコンにも予備を残します）` : 'ログインしていません：このパソコンだけに保存します（タイトル画面でログインできます）'}</p>
           {[...SLOTS.filter((x) => x.key.startsWith('slot')), ...SLOTS.filter((x) => !x.key.startsWith('slot'))].map((x) => slotInfo(x.key, x.label)).map((sl) => (
             <div key={sl.key} className="flex items-center justify-between rounded-xl bg-white px-4 py-2 ring-1 ring-slate-200">
               <div>

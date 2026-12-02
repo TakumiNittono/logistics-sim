@@ -19,8 +19,18 @@ async function ack(page: Page) {
 test('会社を設立して、最初の入金まで遊べる', async ({ page }) => {
   const errors: string[] = []
   page.on('pageerror', (e) => errors.push(String(e)))
+  // クラウド（Supabase）には本当には送らない：テスト中は返事を作って返す
+  await page.route('**/rest/v1/rpc/**', (r) => {
+    const fn = r.request().url().split('/').pop()
+    const body = fn === 'lsim_login' ? true : fn === 'lsim_list' ? [] : fn === 'lsim_load' ? null : new Date().toISOString()
+    return r.fulfill({ contentType: 'application/json', body: JSON.stringify(body) })
+  })
   await page.goto('/')
   await page.evaluate(() => localStorage.clear())
+  await page.reload()
+  await page.getByRole('button', { name: 'ID 1' }).click()
+  await page.getByLabel('パスワード').fill('123')
+  await page.getByRole('button', { name: 'ログイン' }).click()
   await page.getByRole('button', { name: '新しく会社をつくる' }).click()
   await page.getByRole('button', { name: 'この内容で設立する' }).click()
   await page.getByRole('button', { name: '❚❚' }).click()

@@ -18,15 +18,33 @@ export function GameCanvas() {
     <Canvas
       shadows
       orthographic
-      dpr={[1, 1.5]}
+      frameloop="demand"
+      dpr={[1, 1.25]}
       camera={{ position: [40, 34, 46], zoom: 26, near: -200, far: 600 }}
-      gl={{ antialias: true }}
+      gl={{ antialias: true, powerPreference: 'low-power' }}
       onPointerMissed={() => useGame.getState().select(null)}
     >
       <color attach="background" args={['#eaf2f6']} />
+      <Invalidator />
       <SceneRoot />
     </Canvas>
   )
+}
+
+/**
+ * 3D は頼まれた時だけ描く（frameloop="demand"・ADR-0022）。時計が時間を進めた時に 1 枚描くよう、描く関数を時計に渡す。
+ * カメラを動かした時・画面の部品が変わった時は、three.js 側が自分で描く。
+ */
+function Invalidator() {
+  const invalidate = useThree((s) => s.invalidate)
+  useEffect(() => {
+    frame.invalidate = invalidate
+    invalidate()
+    return () => {
+      frame.invalidate = null
+    }
+  }, [invalidate])
+  return null
 }
 
 /**
@@ -139,7 +157,7 @@ function Lights() {
         castShadow
         position={[width / 2, 40, 10]}
         intensity={2}
-        shadow-mapSize={[2048, 2048]}
+        shadow-mapSize={[1024, 1024]}
         shadow-bias={-0.0003}
         shadow-normalBias={0.04}
       />
