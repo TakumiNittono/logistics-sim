@@ -6,7 +6,7 @@
  */
 import { config, DAY, HOUR } from './config'
 import { dayIndex, secOfDay } from './calendar'
-import { accept } from './customers'
+import { accept, makeProspect } from './customers'
 import { addLoan, checkShortage, payday, payTax } from './finance'
 import { dayClose, dayStart, emptyKpi, inboundArrive, inboundUnloaded, monthEnd, orderArrive, pickupArrive, scheduleDay } from './flow'
 import { receivePayment } from './billing'
@@ -23,7 +23,8 @@ import { hireTemp, returnArrive } from './part2'
 import { clockIn, fire, founder, hire, inquiry, leaveAll, lunchEnd, newWorker, salesReturn, shiftEnd, startSales } from './staff'
 import type { Command, GameEvent, GameState } from './types'
 import { buyTech, stopTech } from './tech'
-import { MAX_WIDTH, buildLayout, makeRack, orderById, rebuildLayout, rowsOf } from './warehouse'
+import { MAX_WIDTH, buildLayout, coldSpotsFor, hasCold, makeRack, orderById, rebuildLayout, rowsOf } from './warehouse'
+import { forgetReserved, planCheck } from './cold'
 import { buyBoxes, complaint, dispatchWork, onStep, pickup } from './work'
 import { act, cancelFromList, manualImport, markSeen, onOfficeEvent, orderCount, splitOrder } from './office'
 
@@ -319,6 +320,7 @@ function apply(s: GameState, cmd: Command): Result {
       const c = s.customers.find((x) => x.id === cmd.customerId)
       if (!c || c.status !== 'prospect') return ng('この見積はもう選べません')
       if (s.racks.length === 0 || s.tables.length === 0 || !s.company.office) return ng('契約の前に、ラック・梱包台・事務所をそろえましょう')
+      if (c.cold && !hasCold(s)) return ng('冷凍・冷蔵の商品は、冷凍冷蔵庫がないと預かれません（建設・設備から建てられます）')
       accept(s, c)
       if (s.wms.masterDone) needMaster(s, c.id)
       card(s, 'customerGoods')
@@ -448,6 +450,60 @@ function apply(s: GameState, cmd: Command): Result {
       if (cmd.size) s.settings.batchSize = Math.max(2, Math.min(20, Math.round(cmd.size)))
       const name = { single: '1 件ずつ（シングル）', batch: 'まとめ取り（バッチ）', total: 'トータルピッキング（種まき）' }[cmd.method]
       notify(s, `ピッキングの方式を「${name}」にしました${cmd.method === 'single' ? '' : `（一度に ${s.settings.batchSize ?? config.operations.batchPickWms} 件）`}。数日たったら WMS → 時間分析で比べてみましょう`, 'info')
+      return ok
+    }
+    case 'buildCold': {
+      const C = E.cold
+      if (!s.career.part2) return ng('冷凍冷蔵庫は第2部（賞味期限の記録が始まってから）建てられます')
+      const spots = coldSpotsFor(s, C.spots, cmd.spotId)
+      if (!spots) return ng(cmd.spotId ? `ここから右へ ${C.spots} か所、空きのラック置き場が並んでいません` : `横に並んだ空きのラック置き場が ${C.spots} か所要ります。借り増しか、奥に増築してください`)
+      if (!canPay(s, C.price)) return ng('現金が足りません')
+      const first = !hasCold(s)
+      buyAsset(s, C.name, C.price, C.lifeMonths)
+      spots.forEach((sp, i) => {
+        sp.zone = i < C.chilled ? 'chilled' : 'frozen'
+        sp.used = true
+        s.racks.push(makeRack(s, sp))
+        if (s.company.labelsDone) s.tasks.push({ id: `t${s.idSeq++}`, type: 'labels', status: 'open', assignee: null, createdT: s.time, rackId: s.racks[s.racks.length - 1].id, priority: 5 })
+      })
+      s.layout = { ...s.layout, rackSpots: [...s.layout.rackSpots] } // 形が変わったことを、覚えておいた計算に知らせる
+      const codes = s.racks.slice(-C.spots).map((r) => r.code)
+      notify(s, `冷凍冷蔵庫ができました：冷蔵（${config.temp.chilled.label}）は ${codes.slice(0, C.chilled).join('・')}、冷凍（${config.temp.frozen.label}）は ${codes.slice(C.chilled).join('・')}。電気代・保守で毎月 ${C.monthly.toLocaleString()}円`, 'good')
+      if (first) {
+        const c = makeProspect(s, false, ['frozen', 'chilled'])
+        if (c) notify(s, `さっそく ${c.name}（${c.industry}）から見積の依頼が届きました`, 'good')
+      }
+      cashCheck(s, '冷凍冷蔵庫')
+      dispatchWork(s)
+      return ok
+    }
+    case 'planPutaway': {
+      const why = planCheck(s, cmd.inboundId, cmd.skuId, cmd.slotIds)
+      if (why) return ng(why)
+      const ib = s.inbounds.find((x) => x.id === cmd.inboundId)!
+      ib.plan ??= {}
+      ib.planBy ??= {}
+      if (cmd.slotIds.length === 0) {
+        delete ib.plan[cmd.skuId]
+        delete ib.planBy[cmd.skuId]
+      } else {
+        ib.plan[cmd.skuId] = [...cmd.slotIds]
+        ib.planBy[cmd.skuId] = 'you'
+      }
+      forgetReserved(s)
+      dispatchWork(s)
+      return ok
+    }
+    case 'putawayMode': {
+      if (cmd.mode === 'office' && s.company.wms !== 'active') return ng('入庫指示の画面は WMS が稼働してから使えます')
+      s.settings.putawayPlan = cmd.mode
+      dispatchWork(s)
+      return ok
+    }
+    case 'allocRule': {
+      const c = s.customers.find((x) => x.id === cmd.customerId)
+      if (!c) return ng('荷主が見つかりません')
+      c.rule = cmd.rule
       return ok
     }
     case 'hireTemp': {

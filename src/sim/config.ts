@@ -47,6 +47,25 @@ export const config = {
     labels: { name: '棚番号ラベル', price: 20_000, secondsPerSlot: 45 },
     wms: { name: 'WMS（倉庫管理システム）', price: 600_000, lifeMonths: 60, monthly: 30_000, setupDays: 5 },
     handheld: { name: 'ハンディ端末', price: 50_000 },
+    /**
+     * 冷凍冷蔵庫（ADR-0058）：空いているラック 4 台分の場所に、断熱パネルの部屋を建てる（冷蔵 2 台・冷凍 2 台。中のラックこみ）。
+     * 金額は仮の設定。電気代・保守で毎月かかる
+     */
+    cold: { name: '冷凍冷蔵庫（プレハブ・ラック4台分）', price: 3_600_000, lifeMonths: 120, monthly: 85_000, spots: 4, chilled: 2 },
+  },
+  /** 温度の管理（ADR-0058）。外に出しておいてよい時間（分）・品温の上限（℃）・冷凍庫の中の作業は防寒着で遅くなる */
+  temp: {
+    chilled: { name: '冷蔵', set: 3, limit: 10, outMin: 90, label: '0〜10℃' },
+    frozen: { name: '冷凍', set: -22, limit: -15, outMin: 45, label: '−18℃以下' },
+    frozenWork: 1.25,
+    /** 品温を測る（1 山あたり・秒） */
+    probeSec: 20,
+    /** 期限を箱の印字から手で入力する（1 山あたり・秒） */
+    typeExpSec: 25,
+    /** 届いた時に 1 山に壊れた箱がある確率（冷凍・冷蔵の商品） */
+    brokenRate: 0.05,
+    /** 期限が 2 種類混ざって届く確率（1 行） */
+    mixedExpRate: 0.3,
   },
   /** 10万円未満は買った時に費用（少額減価償却資産の考え方） */
   capitalizeThreshold: 100_000,

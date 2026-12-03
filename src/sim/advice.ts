@@ -8,6 +8,7 @@ import { secOfDay, isBusinessDay, dayIndex, toDate } from './calendar'
 import { accuracy } from './ai'
 import { rankName, rankRevenue } from './career'
 import { capacityHours, committedHours, mondayLoad, quote, shiftHours, USABLE } from './customers'
+import { coldMonthly } from './finance'
 import { grade } from './funding'
 import type { GameState, WmsModuleId } from './types'
 import { totalSlots, usedSlots } from './warehouse'
@@ -38,7 +39,7 @@ export function monthlyOutflow(s: GameState): number {
   }
   const wms = MODULE_IDS.reduce((a, id) => a + (subscribed(s, id) ? MOD[id].monthly : 0), 0)
   const loans = s.loans.reduce((a, l) => a + (l.balance > 0 ? Math.min(l.balance, l.monthlyPrincipal) + (l.balance * l.annualRate) / 12 : 0), 0)
-  return rent + m.utilities + m.system + m.insurance + staff + wms + loans
+  return rent + m.utilities + coldMonthly(s) + m.system + m.insurance + staff + wms + loans
 }
 
 export function advise(s: GameState, cashNow: number): Advice[] {

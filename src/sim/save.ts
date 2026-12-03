@@ -14,7 +14,14 @@ import { reshape } from './warehouse'
 
 export function serialize(s: GameState): string {
   // 出荷済みの注文の道のりは s.shipped にもある。両方を保存するとセーブの半分がこれになり、クラウドの上限を超える
-  return JSON.stringify({ ...s, orders: s.orders.map((o) => (o.status === 'shipped' && o.trail ? { ...o, trail: undefined } : o)) })
+  // 棚の「入荷日」は空なら書かない（読む時に足す）
+  const slots: Record<string, unknown> = {}
+  for (const k in s.slots) {
+    // 入荷日はいつも最後に書く（読み直した時と、続けて遊んだ時で、セーブの文字が同じになるように）
+    const { rcv, ...rest } = s.slots[k]
+    slots[k] = rcv == null ? rest : { ...rest, rcv }
+  }
+  return JSON.stringify({ ...s, slots, orders: s.orders.map((o) => (o.status === 'shipped' && o.trail ? { ...o, trail: undefined } : o)) })
 }
 
 export function deserialize(text: string): GameState {
@@ -33,6 +40,8 @@ export function deserialize(text: string): GameState {
   migrate(s)
   dropWrongExpiry(s)
   if (reshape(s)) notify(s, '倉庫を、横長から奥行きのある形に引っ越しました。ラック・在庫・棚番・家賃はそのままです', 'good')
+  // 棚の入荷日（FIFO 用）は全部の棚に最初から持たせる。途中で項目が増えると、計算が 1 割ほど遅くなる（JavaScript の形の変化）
+  for (const k in s.slots) if (s.slots[k].rcv === undefined) s.slots[k].rcv = null
   return s
 }
 

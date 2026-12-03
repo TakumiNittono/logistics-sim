@@ -7,7 +7,7 @@ import { schedule } from './queue'
 import * as rng from './rng'
 import type { Customer, GameState, Inbound, PriceList, Sku, Worker } from './types'
 import { notify } from './notify'
-import { totalSlots, usedSlots } from './warehouse'
+import { hasCold, totalSlots, usedSlots } from './warehouse'
 import { inboundExp, peakOf } from './part2'
 
 type Template = {
@@ -36,6 +36,9 @@ type Template = {
   /** 料金の上書き（法人など） */
   pickPack?: number
   extraUnit?: number
+  /** 冷凍・冷蔵の商品（商品名 → 温度帯）。保管料は storageMult 倍（ADR-0058） */
+  temps?: Record<string, import('./types').Zone>
+  storageMult?: number
 }
 
 const MONTH_END = { monthsAfter: 1, day: 0, label: '月末締め・翌月末払い' }
@@ -144,6 +147,49 @@ export const TEMPLATES: Template[] = [
   },
 ]
 
+/** 冷凍・冷蔵の荷主（ADR-0058。冷凍冷蔵庫を建てると来る。すべて架空） */
+TEMPLATES.push(
+  {
+    key: 'frozen',
+    names: ['しろくま冷凍食品', 'こおりやまフーズ'],
+    industry: '冷凍食品の通販',
+    description: '冷凍のぎょうざ・アイスなど。冷凍庫（−18℃以下）でしか預かれない。荷下ろしから冷凍庫に入れるまでが勝負で、外に置きすぎると溶けて弁償になる。',
+    skus: 18, monthlyOrders: 450, unitsPerOrder: 1.6, unitsPerCase: 12, unitsPerSlot: 36, value: 900, priceFactor: 1.15,
+    payTerms: MONTH_END,
+    itemNames: ['冷凍ぎょうざ', 'アイスクリーム', '冷凍うどん', '冷凍パスタ', '冷凍えび', '冷凍ハンバーグ'],
+    minStage: 2,
+    shelfDays: 365, returnRate: 0.01, suffixes: ['冷凍食品', 'フローズン', 'アイス'],
+    temps: { 冷凍ぎょうざ: 'frozen', アイスクリーム: 'frozen', 冷凍うどん: 'frozen', 冷凍パスタ: 'frozen', 冷凍えび: 'frozen', 冷凍ハンバーグ: 'frozen' },
+    storageMult: 2.2,
+  },
+  {
+    key: 'chilled',
+    names: ['まきば乳業（直販）', 'こもれび洋菓子'],
+    industry: 'チルド食品の通販（乳製品・洋菓子）',
+    description: 'ヨーグルト・チーズケーキなど、冷蔵（0〜10℃）で期限の短い物。入荷日と期限の順番がよく入れ違うので、先入れ先出し（FIFO）か期限順（FEFO）かで出す物が変わる。',
+    skus: 14, monthlyOrders: 400, unitsPerOrder: 1.5, unitsPerCase: 12, unitsPerSlot: 36, value: 700, priceFactor: 1.1,
+    payTerms: MONTH_END,
+    itemNames: ['ヨーグルト', 'チーズケーキ', 'プリン', '生ハム', 'モッツァレラ', '冷凍ピザ'],
+    minStage: 2,
+    shelfDays: 60, returnRate: 0.01, suffixes: ['乳業', '洋菓子', 'デリ'],
+    temps: { ヨーグルト: 'chilled', チーズケーキ: 'chilled', プリン: 'chilled', 生ハム: 'chilled', モッツァレラ: 'chilled', 冷凍ピザ: 'frozen' },
+    storageMult: 1.8,
+  },
+  {
+    key: 'chilledStore',
+    names: ['みなとチルド（スーパー向け）'],
+    industry: 'スーパーへのチルド品の補充（法人）',
+    description: 'スーパーの店舗へ冷蔵品をケースで納品。納品期限（1/3 ルール）があるので、期限の早い物でも残りが足りなければ出せない。',
+    skus: 12, monthlyOrders: 90, unitsPerOrder: 48, unitsPerCase: 12, unitsPerSlot: 72, value: 300, priceFactor: 1.05,
+    payTerms: MONTH_END,
+    itemNames: ['ヨーグルト', '牛乳', 'チーズ', 'ハム', '豆腐', '納豆'],
+    minStage: 2,
+    shelfDays: 60, b2b: true, minRank: 2, suffixes: ['チルド', '日配'],
+    temps: { ヨーグルト: 'chilled', 牛乳: 'chilled', チーズ: 'chilled', ハム: 'chilled', 豆腐: 'chilled', 納豆: 'chilled' },
+    storageMult: 1.8, pickPack: 3_000, extraUnit: 10,
+  },
+)
+
 /** 名前を使い切ったあとに作る名前の頭（すべて架空） */
 const PREFIX = ['あおば', 'かもめ', 'ひなた', 'みどり', 'そよかぜ', 'つばさ', 'こはる', 'あかね', 'ゆずは', 'しろくま', 'ほしぞら', 'わかば', 'すずらん', 'あさひ', 'はやて', 'もみじ', 'いろは', 'みなも', 'くすのき', 'なごみ']
 
@@ -183,13 +229,15 @@ function freshName(s: GameState, t: Template, used: Set<string>): string | null 
   return null
 }
 
-export function makeProspect(s: GameState, tutorial = false): Customer | null {
+export function makeProspect(s: GameState, tutorial = false, only?: string[]): Customer | null {
   const stage = s.progress.stage
   const rank = s.career?.rank ?? 0
   const used = new Set(s.customers.filter((c) => c.status === 'active' || c.status === 'prospect').map((c) => c.name))
+  // 冷凍・冷蔵の荷主は、冷凍冷蔵庫を建ててから来る（建てていない会社の見込み客の出方は前と同じ）
+  const cold = hasCold(s)
   const pool = tutorial
     ? TEMPLATES.filter((t) => t.key === 'health')
-    : TEMPLATES.filter((t) => t.minStage <= stage && (t.minRank ?? 0) <= rank && (!t.minRank || s.career?.part2) && freshName(s, t, used) !== null)
+    : TEMPLATES.filter((t) => (only ? only.includes(t.key) : t.minStage <= stage && (t.minRank ?? 0) <= rank && (!t.minRank || s.career?.part2)) && (!t.temps || cold) && freshName(s, t, used) !== null)
   if (pool.length === 0) return null
   const t = rng.pick(s, pool)
   const name = tutorial ? t.names[0] : freshName(s, t, used)!
@@ -199,7 +247,7 @@ export function makeProspect(s: GameState, tutorial = false): Customer | null {
   const prices: PriceList = {
     baseFee: Math.round((p.baseFee * f) / 1000) * 1000,
     inboundPerUnit: Math.max(10, Math.round(p.inboundPerUnit * f)),
-    storagePerSlotDay: Math.max(50, Math.round(p.storagePerSlotDay * f)),
+    storagePerSlotDay: Math.max(50, Math.round(p.storagePerSlotDay * f * (t.storageMult ?? 1))),
     pickPackPerOrder: Math.round(((t.pickPack ?? p.pickPackPerOrder) * f) / 10) * 10,
     extraUnit: t.extraUnit ?? p.extraUnit,
   }
@@ -233,6 +281,7 @@ export function makeProspect(s: GameState, tutorial = false): Customer | null {
     returnRate: t.returnRate,
     returnFee: config.part2.returns.fee,
   }
+  if (t.temps) c.cold = true
   for (let i = 0; i < nSku; i++) {
     const item = t.itemNames[i % t.itemNames.length]
     const variant = Math.floor(i / t.itemNames.length) + 1
@@ -247,6 +296,11 @@ export function makeProspect(s: GameState, tutorial = false): Customer | null {
       weight: Math.round(1000 / Math.pow(i + 1, 0.9)) / 1000,
       color,
       shelfDays: noExpiry(item) ? undefined : t.shelfDays,
+    }
+    if (t.temps) {
+      sku.temp = t.temps[item]
+      // 期限をバーコードに入れている商品と、箱に印字しているだけの商品がある（印字だけなら手で入力）
+      sku.expInCode = rng.chance(s, 0.6)
     }
     s.skus[sku.id] = sku
     c.skuIds.push(sku.id)
@@ -308,7 +362,8 @@ export function quote(s: GameState, c: Customer): Quote {
     units,
     slots,
     hours,
-    freeSlots: totalSlots(s) - usedSlots(s),
+    // 冷凍・冷蔵の荷主は冷凍冷蔵庫の空き、ほかは常温の棚の空き（冷凍冷蔵庫がなければ前と同じ）
+    freeSlots: hasCold(s) ? Object.values(s.slots).filter((x) => x.actual <= 0 && !!x.zone === !!c.cold).length : totalSlots(s) - usedSlots(s),
     capacityHours: capacityHours(s),
     usedHours: committedHours(s),
     factor: f.factor,
@@ -434,6 +489,12 @@ export function addInbound(s: GameState, c: Customer, lines: Inbound['lines'], a
   for (const l of lines) {
     if (rng.chance(s, config.errors.supplierShortPerLine)) l.actual = Math.max(0, l.declared - rng.int(s, 1, 3))
     l.exp = inboundExp(s, l.skuId, arriveT)
+    // 冷凍・冷蔵の商品（ADR-0058）：期限が 2 種類混ざる・壊れた箱が混ざることがある。前からの商品は前のまま（乱数も引かない）
+    const sku = s.skus[l.skuId]
+    if (sku.temp) {
+      if (l.exp !== undefined && l.cases >= 2 && rng.chance(s, config.temp.mixedExpRate)) l.exp2 = l.exp + (rng.int(s, -9, 9) || 3)
+      if (rng.chance(s, config.temp.brokenRate * Math.ceil(l.cases / 4))) l.broken = Math.min(l.actual, sku.unitsPerCase)
+    }
   }
   const ib: Inbound = { id: `ib${s.idSeq++}`, customerId: c.id, lines, arriveT, status: 'scheduled', initial }
   s.inbounds.push(ib)

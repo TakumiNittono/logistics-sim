@@ -11,7 +11,7 @@ import { card, notify, once } from './notify'
 import { checkProgress, monthCards } from './progress'
 import { schedule } from './queue'
 import * as rng from './rng'
-import type { Customer, GameState, Kpi, MonthStat, Order, StageLot } from './types'
+import type { ClientMonth, Customer, GameState, Kpi, MonthStat, Order, StageLot } from './types'
 import { resetMonthHours } from './staff'
 import { dispatchWork, retryBackorders } from './work'
 import { slotsByCustomer, orderById } from './warehouse'
@@ -195,13 +195,22 @@ export function inboundUnloaded(s: GameState, id: string): void {
     let casesLeft = l.cases
     let actualLeft = l.actual
     const sku = s.skus[l.skuId]
+    const piles = Math.ceil(l.cases / 4)
+    let k = 0
     while (casesLeft > 0) {
       const n = Math.min(4, casesLeft)
       const a = casesLeft === n ? actualLeft : Math.min(actualLeft, n * sku.unitsPerCase)
       const lot: StageLot = { id: `lot${s.idSeq++}`, inboundId: ib.id, customerId: ib.customerId, skuId: l.skuId, cases: n, actual: a, book: null, state: 'unchecked', cell: cell++, exp: l.exp }
+      // 冷凍・冷蔵（ADR-0058）：外に出した時刻から温度が上がり始める。期限が 2 種類なら後ろの箱は別の期限。壊れた箱は最後の山に
+      if (sku.temp) {
+        lot.t = s.time
+        if (l.exp2 !== undefined && k >= Math.max(1, Math.floor(piles / 2))) lot.exp = l.exp2
+        if (l.broken && k === piles - 1) lot.broken = Math.min(l.broken, a)
+      }
       s.staging.push(lot)
       casesLeft -= n
       actualLeft -= a
+      k++
     }
   }
   dispatchWork(s)
@@ -305,6 +314,10 @@ export function monthEnd(s: GameState): void {
     month, kpi: s.kpi, wms: s.company.wms === 'active', labels: s.company.labelsDone, wmsEffect: s.wms.effect, wmsFee: fee,
     billingLeak: Math.round(s.wms.billingLeak), accuracy: Math.round(accuracy(s) * 10000) / 10000, revenue: pl.totalRevenue, profit: pl.profit,
   }
+  const cm = clientMonth(s, month)
+  if (cm) stat.clients = cm
+  // 月の記録には荷主別の時間を 2 重に残さない（clients に入れた）
+  if (stat.kpi.custSec) stat.kpi = { ...stat.kpi, custSec: undefined }
   s.months.push(stat)
   techMonth(s)
   const era = eraOf(s)
@@ -331,6 +344,21 @@ export function monthEnd(s: GameState): void {
   fiscalYearEnd(s)
   compact(s)
   checkProgress(s)
+}
+
+/** その月に請求した分を、荷主・種類ごとに（荷主別の採算・ADR-0060）。作業時間は今月の kpi から */
+function clientMonth(s: GameState, month: string): Record<string, ClientMonth> | null {
+  const inv = new Set(s.invoices.filter((i) => i.month === month).map((i) => i.id))
+  const out: Record<string, ClientMonth> = {}
+  const get = (cid: string) => (out[cid] ??= { rev: {}, qty: {}, sec: 0 })
+  for (const r of s.workRecords) {
+    if (r.invoiceId === null || !inv.has(r.invoiceId)) continue
+    const x = get(r.customerId)
+    x.rev[r.kind] = (x.rev[r.kind] ?? 0) + r.amount
+    x.qty[r.kind] = (x.qty[r.kind] ?? 0) + r.qty
+  }
+  for (const [cid, sec] of Object.entries(s.kpi.custSec ?? {})) get(cid).sec = Math.round(sec)
+  return Object.keys(out).length ? out : null
 }
 
 /** 入金まで終わった古い作業実績は消す（売上は仕訳に残っている）。セーブを小さく保つ */

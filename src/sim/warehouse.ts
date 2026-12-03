@@ -4,7 +4,7 @@
  * 人は「今いる場所 → 通路 → 目的地の前」と直角に歩く。
  */
 import { config } from './config'
-import type { GameState, Layout, Order, Rack, Slot, Spot, Vec2 } from './types'
+import type { GameState, Layout, Order, Rack, Slot, Spot, Vec2, Zone } from './types'
 
 export const DEPTH = 13
 export const MAIN_AISLE_Z = 7.4
@@ -71,7 +71,7 @@ export function rebuildLayout(old: Layout, width: number, rows = rowsOf(old), ad
     const taken = new Set(before.map((o) => o.id))
     for (const sp of spots) {
       const o = before.find((b) => same(b, sp))
-      if (o) Object.assign(sp, { id: o.id, used: o.used })
+      if (o) Object.assign(sp, { id: o.id, used: o.used }, o.zone ? { zone: o.zone } : {})
       else {
         for (let n = 2, id = sp.id; taken.has(sp.id); n++) sp.id = `${id}_${n}`
         taken.add(sp.id)
@@ -103,7 +103,7 @@ export function reshape(s: GameState): boolean {
       const o = order[i]
       if (o) {
         at.set(o.id, sp.pos)
-        Object.assign(sp, { id: o.id, used: o.used })
+        Object.assign(sp, { id: o.id, used: o.used }, o.zone ? { zone: o.zone } : {})
       } else {
         for (let k = 2, id = sp.id; ids.has(sp.id); k++) sp.id = `${id}_${k}`
         ids.add(sp.id)
@@ -143,6 +143,55 @@ export function reshape(s: GameState): boolean {
   return true
 }
 
+// ───────────── 冷凍冷蔵庫（ADR-0058） ─────────────
+
+/** 区画の温度帯（常温は undefined） */
+export const zoneOf = (sl: Slot): Zone | undefined => sl.zone
+
+/**
+ * 冷凍冷蔵庫を建てられる場所：同じ列で、横に並んだ空きのラック置き場 n か所。
+ * start を渡すと、その場所から右へ n か所（建てる場所を選んだ時）。渡さなければ手前の列の右端から探す
+ */
+export function coldSpotsFor(s: GameState, n: number, start?: string): Spot[] | null {
+  const byRow = new Map<number, Spot[]>()
+  for (const sp of s.layout.rackSpots) (byRow.get(rowOf(sp.pos.z)) ?? byRow.set(rowOf(sp.pos.z), []).get(rowOf(sp.pos.z))!).push(sp)
+  if (start) {
+    const sp0 = s.layout.rackSpots.find((x) => x.id === start)
+    if (!sp0) return null
+    const list = byRow.get(rowOf(sp0.pos.z))!.slice().sort((a, b) => a.pos.x - b.pos.x)
+    const i = list.indexOf(sp0)
+    const run = list.slice(i, i + n)
+    return run.length === n && run.every((sp, k) => !sp.used && (k === 0 || Math.abs(sp.pos.x - run[k - 1].pos.x - 2) < 0.01)) ? run : null
+  }
+  for (const row of [...byRow.keys()].sort((a, b) => a - b)) {
+    const list = byRow.get(row)!.sort((a, b) => b.pos.x - a.pos.x)
+    for (let i = 0; i + n <= list.length; i++) {
+      const run = list.slice(i, i + n)
+      if (run.every((sp, k) => !sp.used && (k === 0 || Math.abs(run[k - 1].pos.x - sp.pos.x - 2) < 0.01))) return run.reverse()
+    }
+  }
+  return null
+}
+
+/** 冷凍冷蔵庫の部屋（3D と画面用）。温度帯のついた場所を、列ごと・隣どうしでまとめる */
+export type ColdRoom = { zone: Zone; x0: number; x1: number; z0: number; z1: number; spots: Spot[] }
+export function coldRooms(l: Layout): ColdRoom[] {
+  const out: ColdRoom[] = []
+  const spots = l.rackSpots.filter((sp) => sp.zone).sort((a, b) => a.pos.z - b.pos.z || a.pos.x - b.pos.x)
+  for (const sp of spots) {
+    const last = out[out.length - 1]
+    if (last && last.zone === sp.zone && Math.abs(last.spots[0].pos.z - sp.pos.z) < 0.01 && Math.abs(last.spots[last.spots.length - 1].pos.x + 2 - sp.pos.x) < 0.01) {
+      last.spots.push(sp)
+      last.x1 = sp.pos.x + 1.5
+    } else out.push({ zone: sp.zone!, x0: sp.pos.x - 0.5, x1: sp.pos.x + 1.5, z0: sp.pos.z - (BAY * BAYS) / 2 - 0.15, z1: sp.pos.z + (BAY * BAYS) / 2 + 0.15, spots: [sp] })
+  }
+  return out
+}
+
+export function hasCold(s: GameState, zone?: Zone): boolean {
+  return s.layout.rackSpots.some((sp) => sp.zone && (!zone || sp.zone === zone))
+}
+
 export function rackCode(i: number): string {
   return String.fromCharCode(65 + (i % 26)) + (i >= 26 ? String(Math.floor(i / 26)) : '')
 }
@@ -150,6 +199,7 @@ export function rackCode(i: number): string {
 export function makeRack(s: GameState, spot: Spot): Rack {
   const idx = s.racks.length
   const rack: Rack = { id: `rack-${spot.id}`, spotId: spot.id, pos: { ...spot.pos }, code: rackCode(idx), slotIds: [] }
+  if (spot.zone) rack.zone = spot.zone
   const z0 = spot.pos.z - (BAY * BAYS) / 2
   for (let level = 0; level < LEVELS; level++) {
     for (let bay = 0; bay < BAYS; bay++) {
@@ -166,7 +216,9 @@ export function makeRack(s: GameState, spot: Spot): Rack {
         bookSkuId: null,
         incoming: 0,
         outgoing: 0,
+        rcv: null,
       }
+      if (spot.zone) slot.zone = spot.zone
       s.slots[id] = slot
       rack.slotIds.push(id)
     }

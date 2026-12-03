@@ -20,14 +20,16 @@ import { DAY, HOUR } from './config'
 import { addBusinessDays, dayIndex, fmtTime, isBusinessDay, nextBusinessDay, secOfDay } from './calendar'
 import { addInbound, changeSatisfaction, weeklyDemand } from './customers'
 import { post } from './ledger'
-import { notify } from './notify'
+import { notify, once } from './notify'
 import { schedule } from './queue'
 import * as rng from './rng'
 import { locCode, orderNo } from './codes'
 import { trail, tx, wmsOn } from './trace'
+import { has } from './wms'
+import { dateOf } from './cold'
 import type { Customer, GameState, Order, Slot, StageLot } from './types'
 
-export type OfficeKind = 'importError' | 'linkDown' | 'cancelReq' | 'allocShort' | 'adjust' | 'labelError'
+export type OfficeKind = 'importError' | 'linkDown' | 'cancelReq' | 'allocShort' | 'adjust' | 'labelError' | 'dateRev' | 'recall'
 
 export type OfficeItem = {
   id: string
@@ -51,6 +53,12 @@ export type OfficeItem = {
   /** 在庫差異：区画ごとの帳簿と 1 回目に数えた数 */
   slots?: { id: string; book: number; counted: number }[]
   rackCode?: string
+  /** 日付逆転：止めている入荷の山と、その期限・棚にある一番新しい期限（日の番号）。回収：対象のロットの期限 */
+  lotId?: string
+  lotExp?: number
+  shelfExp?: number
+  /** 回収：このロットを送ったかもしれない出荷（件数） */
+  shippedN?: number
   /** 見て「あとで」を押した（時間を止めるのをやめる） */
   seen?: boolean
   choice?: string
@@ -72,7 +80,7 @@ export type OfficeState = {
 
 export const OFFICE = {
   /** 1 日あたりの起きやすさ（倉庫全体）。注文が多いほど少し増えるが、上限あり */
-  perDay: { cancelReq: 0.3, linkDown: 0.08, labelError: 0.25 },
+  perDay: { cancelReq: 0.3, linkDown: 0.08, labelError: 0.25, recall: 0.04 },
   /** 注文 1 件ごとの取込エラーの確率 */
   importError: 0.0012,
   /** 取込エラーがある間、同じ荷主の次の注文も同じ商品を含む確率（新商品が売れている） */
@@ -255,6 +263,8 @@ function gen(s: GameState, k: string): void {
     const c = rng.pick(s, free)
     const it = add(s, { kind: 'linkDown', t: s.time, visibleT: s.time + 90 * 60, due: s.time + 90 * 60 + 2 * HOUR, customerId: c.id, held: [] })
     st.down[c.id] = it.id
+  } else if (k === 'recall') {
+    genRecall(s)
   } else if (k === 'labelError') {
     const cands = s.orders.filter((o) => o.status === 'packed' && !o.hold && !o.stop && !o.b2b)
     if (cands.length === 0) return
@@ -307,6 +317,18 @@ export function choicesOf(s: GameState, it: OfficeItem): OfficeChoice[] {
         { id: 'ask', label: '荷主に住所を確認して、直してから送り状を出す', desc: '返事まで約 45 分。集荷に間に合えば今日出る' },
         { id: 'ship', label: '番地なしのまま出す（運送会社に任せる）', desc: 'すぐ出せる' },
       ]
+    case 'dateRev':
+      return [
+        { id: 'ask', label: '棚に入れる前に、荷主に確認する', desc: '返事まで約 1 時間。その間この山は入荷場で待つ' },
+        { id: 'put', label: 'そのまま棚に入れる', desc: 'すぐ入る。荷主には言わない' },
+      ]
+    case 'recall': {
+      const list: OfficeChoice[] = []
+      if (has(s, 'lot')) list.push({ id: 'lot', label: `WMS でこのロット（期限 ${dateOf(it.lotExp!)}）だけ止めて、送った先を調べる`, desc: '30 分。ほかのロットは出荷を続けられる' })
+      list.push({ id: 'all', label: `${s.skus[it.skuId!]?.name ?? ''} を全部止める`, desc: has(s, 'lot') ? '安全。でも問題のないロットも 4 時間出せない' : 'ロット（期限）を記録していないので、どれが対象か分からない。4 時間止めて、全部の箱の期限を見て回る' })
+      list.push({ id: 'none', label: '様子を見る', desc: '何もしない' })
+      return list
+    }
   }
 }
 
@@ -325,6 +347,10 @@ export function title(s: GameState, it: OfficeItem): string {
       return `在庫差異の承認：ラック ${it.rackCode} の ${it.slots!.length} 区画が帳簿と違う`
     case 'labelError':
       return `送り状エラー：${orderNo(it.orderIds![0])} の住所に番地がない`
+    case 'dateRev':
+      return `日付逆転：${c} の ${s.skus[it.skuId!]?.name ?? ''}（届いた期限 ${dateOf(it.lotExp!)} ＜ 棚の期限 ${dateOf(it.shelfExp!)}）`
+    case 'recall':
+      return `回収の連絡：${c} の ${s.skus[it.skuId!]?.name ?? ''}（期限 ${dateOf(it.lotExp!)} のロット）`
   }
 }
 
@@ -335,6 +361,8 @@ export const LESSON: Record<OfficeKind, string> = {
   cancelReq: 'WMS があれば、注文がいまどの段階か（引当前・ピッキング中・梱包済）がすぐ分かり、出荷前なら止められる。紙だと「どこにあるか」から探すことになり、たいてい間に合わない。',
   allocShort: '引当は「帳簿の在庫を注文に割り当てる」こと。割り当てられない注文は倉庫の判断で出さず、荷主と相談する（急ぎ入荷・分納・お客さんへの連絡）。急ぐほど荷主の売上を守れる。',
   adjust: '在庫を直す（在庫調整）は、帳簿の数を変える＝荷主の資産の数を変えること。だから 1 人の数え直しだけで決めず、2 回数えて承認する。調整の記録と理由は、荷主へ報告する。',
+  dateRev: '日付逆転＝前に入った物より、期限の古い物が届くこと。お店（スーパー・コンビニ）は、前より古い日付を受け取らないことが多い。WMS は検品で期限を読むので気づける。棚に入れる前に荷主に確認して、入れるか返すかを決めてもらう。',
+  recall: '回収で大事なのは「どのロットを・どこに送ったか」がすぐ分かること。WMS で入荷と出荷のたびに期限（ロット）を記録していれば、そのロットだけ止めて、送り先の一覧を荷主に渡せる。記録がないと、全部止めて 1 箱ずつ見るしかない。',
   labelError: '住所の不備は、出す前に直すのが一番安い。出してしまうと「宛先不明」で戻ってきて、運賃が往復かかり、お客さんにも届かない。',
 }
 
@@ -417,6 +445,35 @@ export function act(s: GameState, id: string, choice: string, by: 'you' | 'auto'
         finish(s, it, false, '帳簿のままにしました。ズレは残り、ピッキングで「帳簿にあるのに棚にない」が起きます')
       }
       break
+    case 'dateRev': {
+      const lot = s.staging.find((l) => l.id === it.lotId)
+      if (choice === 'ask') wait(s, it, HOUR)
+      else {
+        if (lot) lot.hold = undefined
+        if (c.b2b) {
+          changeSatisfaction(c, -2)
+          finish(s, it, false, 'そのまま棚に入れました。お店に前より古い日付が届き、受け取りを断られました（満足度 −2）')
+        } else {
+          changeSatisfaction(c, -1)
+          finish(s, it, false, 'そのまま棚に入れました。あとで荷主から「なんで言ってくれなかったの」と言われました（満足度 −1）')
+        }
+      }
+      break
+    }
+    case 'recall': {
+      const targets = it.slots!.map((x) => s.slots[x.id]).filter((x): x is Slot => !!x)
+      if (choice === 'lot') {
+        for (const sl of targets) sl.hold = true
+        wait(s, it, 30 * 60)
+      } else if (choice === 'all') {
+        for (const sl of slotsOfSku(s, it.skuId!)) sl.hold = true
+        wait(s, it, 4 * HOUR)
+      } else {
+        changeSatisfaction(c, -5)
+        finish(s, it, false, `何もしないうちに、対象のロットも出荷されました。荷主はお客さん全員に連絡して回収することになり、信用を大きく失いました（満足度 −5）`)
+      }
+      break
+    }
     case 'labelError': {
       const o = orderById(s, it.orderIds![0])
       if (choice === 'ask') wait(s, it, 45 * 60)
@@ -471,6 +528,24 @@ function resolve(s: GameState, it: OfficeItem): void {
       finish(s, it, it.by !== 'late', `2 回数えて、${it.slots!.length} 区画の帳簿を実物に合わせました。調整の記録を荷主に報告します`)
       break
     }
+    case 'dateRev': {
+      const lot = s.staging.find((l) => l.id === it.lotId)
+      if (lot) lot.hold = undefined
+      finish(s, it, it.by !== 'late', `荷主に確認しました。「この商品は通販で売るので、入れてかまわない」と了承をもらい、棚に入れます${it.by === 'late' ? '（確認が遅れたので、その間この山は入荷場で待っていました）' : ''}`)
+      break
+    }
+    case 'recall': {
+      let n = 0
+      for (const x of it.slots!) {
+        const sl = s.slots[x.id]
+        if (sl) n += takeOut(s, sl, it.lotExp!)
+      }
+      for (const sl of slotsOfSku(s, it.skuId!)) sl.hold = false
+      for (const x of it.slots!) if (s.slots[x.id]) s.slots[x.id].hold = false
+      const where = it.choice === 'lot' ? `WMS の出荷記録から、このロットを送ったかもしれないお客さん ${it.shippedN} 件の一覧を荷主に渡しました` : has(s, 'lot') ? 'ほかのロットも止めていたので、その間の出荷が遅れました' : '期限を記録していないので、どのお客さんに送ったかは分かりません。荷主は、この商品を買った全員に連絡することになります'
+      finish(s, it, it.choice === 'lot' || (!has(s, 'lot') && it.by !== 'late'), `期限 ${dateOf(it.lotExp!)} のロット ${n} 個を止めて、荷主へ返しました。${where}`)
+      break
+    }
     case 'labelError': {
       const o = orderById(s, it.orderIds![0])
       if (o) o.hold = undefined
@@ -508,6 +583,8 @@ function expire(s: GameState, it: OfficeItem): void {
     case 'allocShort': return void late('wait')
     case 'adjust': return void late('approve')
     case 'labelError': return void late('ask')
+    case 'dateRev': return void late('ask')
+    case 'recall': return void late('all')
   }
 }
 
@@ -523,7 +600,7 @@ export function onOfficeEvent(s: GameState, d: Record<string, number | string>):
 }
 
 /** 事務員がする、ふつうの対応 */
-export function autoChoice(_s: GameState, it: OfficeItem): string {
+export function autoChoice(s: GameState, it: OfficeItem): string {
   switch (it.kind) {
     case 'importError': return 'ask'
     case 'linkDown': return 'both'
@@ -531,7 +608,71 @@ export function autoChoice(_s: GameState, it: OfficeItem): string {
     case 'allocShort': return 'rush'
     case 'adjust': return 'recount'
     case 'labelError': return 'ask'
+    case 'dateRev': return 'ask'
+    case 'recall': return has(s, 'lot') ? 'lot' : 'all'
   }
+}
+
+// ───────────── 日付逆転・回収（ADR-0061） ─────────────
+
+/**
+ * 検品で期限を読んだ時：棚にある同じ商品より古い期限なら、棚に入れる前に止めて事務所へ（日付逆転）。
+ * 期限を記録している（期限管理が動いている）時だけ気づける
+ */
+export function checkDateReverse(s: GameState, lot: StageLot): void {
+  // 冷凍・冷蔵は待たせると傷むので、ここでは止めない（庫内で確認する）
+  if (!officeOn(s) || !has(s, 'lot') || lot.exp == null || lot.ret || s.skus[lot.skuId].temp) return
+  // 今週もう 1 件出ていれば、棚を見て回らない（軽くするため）
+  const week = Math.floor(dayIndex(s.time) / 7)
+  if (s.daily.dateRev === week) return
+  let newest = -1
+  for (const sl of slotsOfSku(s, lot.skuId)) {
+    if (sl.actual <= 0) continue
+    newest = Math.max(newest, sl.exp ?? -1, sl.exp2 ?? -1)
+  }
+  if (newest < 0 || lot.exp >= newest) return
+  // 倉庫全体で 1 週間に 1 件まで（毎日来ると、確認の仕事ばかりになる）
+  if (!once(s, 'dateRev', Math.floor(dayIndex(s.time) / 7))) return
+  const it = add(s, { kind: 'dateRev', t: s.time, visibleT: s.time, due: s.time + 2 * HOUR, customerId: lot.customerId, skuId: lot.skuId, lotId: lot.id, lotExp: lot.exp, shelfExp: newest })
+  lot.hold = it.id
+  tx(s, { kind: 'inspect', who: 'WMS', from: 'handy', to: 'wms', ref: lot.inboundId, ok: false, table: '入荷実績（日付逆転）', text: `日付逆転：${s.skus[lot.skuId].name} の期限 ${dateOf(lot.exp)} は、棚にある物（${dateOf(newest)}）より古い。棚入れを止めて事務所へ` })
+}
+
+/** 回収の連絡：期限を記録している 1 層だけの区画から、ロット（期限）を 1 つ選ぶ */
+function genRecall(s: GameState): void {
+  const cands = Object.values(s.slots).filter((sl) => sl.skuId && sl.exp != null && sl.exp2 == null && sl.actual > 0 && !sl.hold && sl.outgoing === 0 && sl.incoming === 0)
+  if (cands.length === 0) return
+  const one = rng.pick(s, cands)
+  const skuId = one.skuId!
+  const exp = one.exp!
+  const sku = s.skus[skuId]
+  const targets = cands.filter((sl) => sl.skuId === skuId && sl.exp === exp)
+  const shippedN = s.shipped.filter((r) => s.time - r.shippedT < 30 * DAY && r.lines.some((l) => l.skuId === skuId)).length
+  tx(s, { kind: 'order', who: cust(s, sku.customerId).name, from: 'client', to: 'wms', ref: skuId, ok: false, table: '回収依頼', text: `回収の連絡：${sku.name} の期限 ${dateOf(exp)} のロットに異物が入っているかもしれない。出荷を止めて、送った先を教えてほしい` })
+  add(s, { kind: 'recall', t: s.time, visibleT: s.time, due: s.time + 2 * HOUR, customerId: sku.customerId, skuId, lotExp: exp, shippedN, slots: targets.map((sl) => ({ id: sl.id, book: sl.book, counted: sl.actual })) })
+}
+
+function slotsOfSku(s: GameState, skuId: string): Slot[] {
+  return Object.values(s.slots).filter((sl) => sl.skuId === skuId)
+}
+
+/** 回収：区画から、その期限の物を全部出して荷主へ返す（出荷作業に入っている区画はそのまま） */
+function takeOut(s: GameState, sl: Slot, exp: number): number {
+  if (!sl.skuId || sl.exp !== exp || sl.exp2 != null || sl.outgoing > 0 || sl.incoming > 0 || sl.actual <= 0) return 0
+  const n = sl.actual
+  s.counters.unitsRemoved[sl.skuId] = (s.counters.unitsRemoved[sl.skuId] ?? 0) + n
+  if (sl.bookSkuId === sl.skuId) sl.book = Math.max(0, sl.book - n)
+  sl.actual = 0
+  sl.skuId = null
+  sl.exp = null
+  sl.expQty = 0
+  sl.exp2 = null
+  if (sl.rcv != null) sl.rcv = null
+  if (sl.book <= 0) {
+    sl.book = 0
+    sl.bookSkuId = null
+  }
+  return n
 }
 
 /** 見た（時間を止めない） */

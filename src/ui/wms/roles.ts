@@ -28,7 +28,10 @@ export const MENU: MenuGroup[] = [
   },
   {
     name: '入荷管理',
-    items: [{ id: 'inbound', code: 'NYK010', label: '入荷予定・検品実績', icon: '📥', desc: '荷主から届いた入荷予定（ASN）と、検品で数えた数の照合' }],
+    items: [
+      { id: 'inbound', code: 'NYK010', label: '入荷予定・検品実績', icon: '📥', desc: '荷主から届いた入荷予定（ASN）と、検品で数えた数の照合' },
+      { id: 'putplan', code: 'NYK020', label: '入庫指示（ロケ指示）', icon: '🧭', desc: '届く商品をどの棚に入れるか、事務所が決めて作業員のハンディに出す' },
+    ],
   },
   {
     name: '在庫管理',
@@ -51,6 +54,10 @@ export const MENU: MenuGroup[] = [
       { id: 'work', code: 'SGY010', label: '作業進捗', icon: '👷', desc: '作業員ごとの今の作業とハンディの画面' },
       { id: 'time', code: 'SGY020', label: '作業時間分析', icon: '⏱️', desc: 'どこで時間がかかっているか' },
     ],
+  },
+  {
+    name: 'お金',
+    items: [{ id: 'profit', code: 'SEI010', label: '荷主別の採算', icon: '💴', desc: '荷主ごとの 売上・費用・もうけ と、請求の内訳' }],
   },
   { name: '照会', items: [{ id: 'trace', code: 'SHK010', label: '出荷追跡', icon: '🔍', desc: '1 つの荷物の道のり（受注から出荷まで）' }] },
   {
@@ -75,8 +82,8 @@ export const ALL_ITEMS: MenuItem[] = MENU.flatMap((g) => g.items)
 /** 画面ごとに開ける人 */
 export const ACCESS: Record<'owner' | 'office' | 'leader', ScreenTab[]> = {
   owner: ALL_ITEMS.map((i) => i.id),
-  office: ['home', 'tasks', 'inbound', 'stock', 'locs', 'outbound', 'picklist', 'shipping', 'trace', 'items', 'clients', 'links', 'log'],
-  leader: ['home', 'tasks', 'inbound', 'stock', 'locs', 'outbound', 'picklist', 'work', 'time', 'trace', 'log'],
+  office: ['home', 'tasks', 'inbound', 'putplan', 'stock', 'locs', 'outbound', 'picklist', 'shipping', 'trace', 'items', 'clients', 'links', 'log'],
+  leader: ['home', 'tasks', 'inbound', 'putplan', 'stock', 'locs', 'outbound', 'picklist', 'work', 'time', 'trace', 'log'],
 }
 
 export function canOpen(v: Viewer, tab: ScreenTab): boolean {

@@ -31,6 +31,12 @@ export function payday(s: GameState): void {
 }
 
 /** 月末に払う物と、現金が出ない費用（減価償却） */
+/** 冷凍冷蔵庫の毎月の費用（建てた部屋の数 × 月額。ADR-0058） */
+export function coldMonthly(s: GameState): number {
+  const n = s.layout.rackSpots.filter((sp) => sp.zone).length
+  return Math.round(n / config.equipment.cold.spots) * config.equipment.cold.monthly
+}
+
 export function monthEndCosts(s: GameState): void {
   const c = config
   const wh = c.warehouses.find((w) => w.id === s.company.warehouseId)!
@@ -39,6 +45,8 @@ export function monthEndCosts(s: GameState): void {
   const m = c.monthlyCosts
   post(s, '水道光熱費', [['expUtilities', m.utilities, 0], ['cash', 0, m.utilities]], { tag: '経費' })
   post(s, 'システム利用料（会計・メールなど）', [['expSystem', m.system, 0], ['cash', 0, m.system]], { tag: '経費' })
+  const cold = coldMonthly(s)
+  if (cold > 0) post(s, '冷凍冷蔵庫の電気代・保守', [['expUtilities', cold, 0], ['cash', 0, cold]], { tag: '経費' })
   const fee = monthlyFee(s)
   if (fee > 0) {
     const names = MODULE_IDS.filter((id) => subscribed(s, id)).map((id) => c.wms.modules[id].short)

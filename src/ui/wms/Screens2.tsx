@@ -9,6 +9,7 @@ import { fmtDate, fmtTime } from '../../sim/calendar'
 import { carrierOf, fmtTracking, itfOf, janOf, locCode, orderNo, trackingNo } from '../../sim/codes'
 import type { GameState, Order } from '../../sim/types'
 import { has } from '../../sim/wms'
+import { RULE_NAME } from '../../sim/cold'
 import { useGame } from '../../game/store'
 import { Barcode } from '../Barcode'
 import { Table } from './Grid'
@@ -284,7 +285,7 @@ export function Clients({ g }: { g: GameState }) {
         <span>状態：契約中・終了</span>
       </Cond>
       <Table
-        head={['荷主コード', '荷主名', '業種', '状態', '契約開始', '商品数', '基本料/月', '入荷 1個', '保管 1区画/日', '出荷 1件', '支払条件']}
+        head={['荷主コード', '荷主名', '業種', '状態', '契約開始', '商品数', '温度帯', '引当ルール', '基本料/月', '入荷 1個', '保管 1区画/日', '出荷 1件', '支払条件']}
         rows={list.map((c) => [
           <b className="font-mono">{c.id.toUpperCase()}</b>,
           c.name,
@@ -292,6 +293,8 @@ export function Clients({ g }: { g: GameState }) {
           c.status === 'active' ? <span className="text-emerald-700">契約中</span> : <span className="text-slate-400">終了</span>,
           c.startT !== null ? fmtDate(c.startT) : '',
           c.skuIds.length,
+          <span className={c.cold ? 'font-bold text-sky-700' : 'text-slate-400'}>{[...new Set(c.skuIds.map((id) => g.skus[id]?.temp ?? 'amb'))].map((z) => ({ amb: '常温', chilled: '冷蔵', frozen: '冷凍' })[z]).join('・')}</span>,
+          <RuleCell g={g} c={c} />,
           `${c.prices.baseFee.toLocaleString()}円`,
           `${c.prices.inboundPerUnit}円`,
           `${c.prices.storagePerSlotDay}円`,
@@ -299,8 +302,26 @@ export function Clients({ g }: { g: GameState }) {
           c.payTerms.label,
         ])}
       />
+      <div className="mt-2 rounded border border-slate-300 bg-slate-50 p-2 text-[11px] leading-relaxed text-slate-700">
+        <b>引当ルール</b>：注文が来た時に、同じ商品のどの棚から取るかの決まり（期限管理の機能がある時だけ効く）。
+        <b>FIFO</b>＝先に入荷した物から。<b>FEFO</b>＝賞味期限の早い物から。入荷日と期限の順番が入れ違う（後から来た物の方が期限が早い）と、結果が変わります。
+        どちらでも、出荷先の期限の条件（一般は残り日数、店舗向けは 1/3 ルール）を満たさない棚は飛ばして、次の棚から取ります。
+      </div>
       <p className="mt-2 text-[11px] text-slate-500">月末に WMS は、この単価 × その月の作業の記録（入荷した個数・使った区画の日数・出荷件数）で請求の明細を作ります。記録が正しくないと、請求も正しくなりません。</p>
     </div>
+  )
+}
+
+function RuleCell({ g, c }: { g: GameState; c: GameState['customers'][number] }) {
+  const command = useGame((s) => s.command)
+  const dated = c.skuIds.some((id) => g.skus[id]?.shelfDays)
+  if (!dated) return <span className="text-slate-400">—（期限なし）</span>
+  const rule = c.rule ?? 'fefo'
+  return (
+    <select value={rule} disabled={c.status !== 'active'} onChange={(e) => command({ type: 'allocRule', customerId: c.id, rule: e.target.value as 'fifo' | 'fefo' })} className="rounded border border-slate-300 bg-white px-1 text-[11px]" title={RULE_NAME[rule]}>
+      <option value="fefo">FEFO（期限順）</option>
+      <option value="fifo">FIFO（入荷順）</option>
+    </select>
   )
 }
 

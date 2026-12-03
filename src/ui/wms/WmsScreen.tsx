@@ -17,6 +17,8 @@ import { TimeView } from './TimeView'
 import { ALL_ITEMS, MENU, ROLE, canOpen } from './roles'
 import { Clients, Items, Locations, PickList, Shipping, Users } from './Screens2'
 import { OfficeTasks } from './Office'
+import { Profit } from './Profit'
+import { PutPlan, ZoneBadge } from './PutPlan'
 import { openItems } from '../../sim/office'
 import { FLOW, PHASE, STUCK, jobsByOrder, phaseOf, type Phase } from '../../sim/orderflow'
 import { OrderFlow } from '../OrderFlow'
@@ -189,6 +191,8 @@ export function WmsScreen() {
                 {item.id === 'home' && <Home g={g} />}
                 {item.id === 'tasks' && <OfficeTasks g={g} />}
                 {item.id === 'inbound' && <Inbound g={g} sel={screen.ref} client={client} />}
+                {item.id === 'putplan' && <PutPlan g={g} sel={screen.ref} />}
+                {item.id === 'profit' && <Profit g={g} />}
                 {item.id === 'stock' && <Stock g={g} sel={screen.ref} xray={xray} client={client} />}
                 {item.id === 'locs' && <Locations g={g} xray={xray} client={client} />}
                 {item.id === 'outbound' && <Outbound g={g} client={client} />}
@@ -408,22 +412,24 @@ function Inbound({ g, sel, client }: { g: GameState; sel?: string; client: strin
             <span className="text-slate-500">印なし：商品マスタ（契約の時に登録）</span>
           </div>
           <Table
-            head={['商品', 'JAN', '予 ケース', '予 数量', '実 検品数', '実 差異', 'ロット', '期限']}
+            head={['商品', '温度帯', 'JAN', '予 ケース', '予 数量', '実 検品数', '実 破損', '実 差異', 'ロット', '期限']}
             rows={ib.lines.map((l) => {
               const insp = l.inspected
               const state = lineChecked(g, ib, l) // 検品は 4 箱ずつの山で進む。全部の山が済むまで差異は出さない
               const done = state === 'done'
-              const diff = done ? insp! - l.declared : 0
+              const diff = done ? insp! + (l.damaged ?? 0) - l.declared : 0
               const plan = (v: string) => (done ? <span className="text-emerald-800">{v}</span> : <span className="text-sky-700"><b className="mr-1 bg-sky-100 text-[10px]">予</b>{v}</span>)
               return [
                 g.skus[l.skuId]?.name ?? l.skuId,
+                <ZoneBadge z={g.skus[l.skuId]?.temp} />,
                 <span className="font-mono">{janOf(l.skuId)}</span>,
                 <span className="num text-sky-800">{l.cases}</span>,
                 <span className="num text-sky-800">{l.declared}</span>,
                 done ? <b className="num text-emerald-800">{insp}</b> : state === 'part' ? <span className="num text-amber-700">{insp}（途中）</span> : <span className="text-slate-400">未検品</span>,
+                l.damaged ? <b className="num text-rose-600">{l.damaged}（分けた）</b> : '',
                 !done ? '' : <span className={diff === 0 ? 'text-emerald-700' : 'font-bold text-rose-600'}>{diff === 0 ? '一致' : diff > 0 ? `+${diff}` : diff}</span>,
                 l.exp ? plan(lotNo(ib.id, l.skuId)) : <span className="text-slate-400">管理なし</span>,
-                l.exp ? plan(fmtDate(l.exp * 86400)) : <span className="text-slate-400">−</span>,
+                l.exp ? plan(`${fmtDate(l.exp * 86400)}${l.exp2 !== undefined ? ` ／ ${fmtDate(l.exp2 * 86400)}` : ''}`) : <span className="text-slate-400">−</span>,
               ]
             })}
             onRow={(i) => setUnit({ ib: ib.id, sku: ib.lines[i].skuId })}

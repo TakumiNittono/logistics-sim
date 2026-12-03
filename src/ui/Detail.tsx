@@ -151,6 +151,17 @@ export function Detail() {
         <Row k="出荷場の荷物" v={`${g.parcels.length}個`} />
         <Row k="棚番号" v={g.company.labelsDone ? 'あり' : g.company.labels ? '貼っている途中' : 'なし'} />
         <Row k="WMS" v={{ none: 'なし', installing: '設定中', stocktake: '導入の棚卸中', active: '稼働中' }[g.company.wms]} />
+        {g.company.wms === 'active' && (
+          <>
+            <Row k="棚の決め方" v={g.settings.putawayPlan === 'office' ? '事務所が指示する' : 'WMS が自動で決める'} />
+            <p className="pt-1 text-xs leading-relaxed text-slate-600">
+              事務員は、荷主から届いた入荷予定（ASN）を見て、どの棚に入れるかを決め（入庫指示）、作業員のハンディに送ります。冷凍・冷蔵の商品は、冷凍冷蔵庫の棚だけ。
+            </p>
+            <button className="mt-1 w-full rounded-lg bg-[#1f3a5f] py-1.5 text-sm font-bold text-white" onClick={() => useGame.getState().openScreen('putplan')}>
+              🧭 入庫指示の画面を開く（事務員の PC）
+            </button>
+          </>
+        )}
       </div>
     )
   }

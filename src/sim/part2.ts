@@ -15,6 +15,7 @@ import { card, notify, once } from './notify'
 import { schedule } from './queue'
 import * as rng from './rng'
 import type { Customer, GameState, Order, Slot, StageLot, Worker } from './types'
+import { b2cMinDays } from './cold'
 import { addEffect, has, scanOn } from './wms'
 import { newWorker } from './staff'
 
@@ -178,7 +179,8 @@ export function shippable(s: GameState, sl: Slot, o: Order): boolean {
     const sku = sl.skuId ? s.skus[sl.skuId] : null
     return left >= (sku?.shelfDays ?? 0) * P.expiry.b2bMinShare
   }
-  return left >= P.expiry.b2cMinDays
+  const id = sl.skuId ?? sl.bookSkuId
+  return left >= b2cMinDays(id ? s.skus[id] : null)
 }
 
 /**
@@ -226,6 +228,7 @@ export function takeExp(s: GameState, sl: Slot, q: number): number | null | unde
     sl.exp = null
     sl.expQty = 0
     sl.exp2 = null
+    if (sl.rcv != null) sl.rcv = null
   } else if (leftOld <= 0) {
     sl.exp = sl.exp2 ?? sl.exp
     sl.expQty = sl.actual - q
@@ -246,7 +249,7 @@ export function checkShippedExpiry(s: GameState, o: Order, c: Customer): void {
     const sku = s.skus[p.skuId]
     if (!sku.shelfDays || p.exp === undefined || p.exp === null) continue
     const left = p.exp - today
-    if (o.b2b ? left < sku.shelfDays * P.expiry.b2bMinShare : left < P.expiry.b2cMinDays) bad = true
+    if (o.b2b ? left < sku.shelfDays * P.expiry.b2bMinShare : left < b2cMinDays(sku)) bad = true
   }
   if (!bad) return
   if (o.b2b) {
@@ -283,7 +286,7 @@ export function expirySweep(s: GameState): void {
     const sku = s.skus[sl.skuId]
     if (!sku.shelfDays) continue
     const left = sl.exp - today
-    if (lotOn && left < P.expiry.b2cMinDays + 7 && sl.outgoing === 0 && sl.incoming === 0) {
+    if (lotOn && left < b2cMinDays(sku) + 7 && sl.outgoing === 0 && sl.incoming === 0) {
       // 荷主に返す（倉庫から出る）
       s.counters.unitsRemoved[sl.skuId] = (s.counters.unitsRemoved[sl.skuId] ?? 0) + sl.actual
       returned += sl.actual
@@ -295,6 +298,7 @@ export function expirySweep(s: GameState): void {
       sl.exp = null
       sl.expQty = 0
       sl.exp2 = null
+      if (sl.rcv != null) sl.rcv = null
       if (sl.book <= 0) {
         sl.book = 0
         sl.bookSkuId = null

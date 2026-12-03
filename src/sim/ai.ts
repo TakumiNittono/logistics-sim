@@ -8,6 +8,7 @@ import { dayIndex, isBusinessDay } from './calendar'
 import { capacityHours, weeklyDemand } from './customers'
 import { card, notify, once } from './notify'
 import * as rng from './rng'
+import { zoneOk } from './cold'
 import type { GameState, Slot } from './types'
 import { MAIN_AISLE_Z, slotList } from './warehouse'
 import { addEffect, has } from './wms'
@@ -145,9 +146,12 @@ export function planRelocations(s: GameState): void {
   let n = 0
   for (const u of used.slice(0, 20)) {
     if (n >= A.slotting.movesPerDay) break
-    const to = empty[0]
+    // 温度帯の違う棚へは動かさない（常温の物を冷蔵庫へ入れない・ADR-0058）
+    const sku = s.skus[u.x.bookSkuId!]
+    const i = empty.findIndex((e) => !e.hold && zoneOk(sku, e))
+    const to = i < 0 ? undefined : empty[i]
     if (!to || distToTable(s, to) + 3 >= u.dist) continue
-    empty.shift()
+    empty.splice(i, 1)
     s.tasks.push({ id: `t${s.idSeq++}`, type: 'relocate', status: 'open', assignee: null, createdT: s.time, fromSlotId: u.x.id, toSlotId: to.id, priority: 7 })
     n++
   }
@@ -161,6 +165,7 @@ export function relocate(s: GameState, fromId: string, toId: string): void {
   const a = s.slots[fromId]
   const b = s.slots[toId]
   if (!a || !b || b.actual > 0 || b.skuId !== null || a.outgoing > 0 || a.incoming > 0) return
+  if (a.skuId && !zoneOk(s.skus[a.skuId], b)) return
   const mismatch = a.bookSkuId !== a.skuId || a.book !== a.actual
   b.skuId = a.skuId
   b.actual = a.actual

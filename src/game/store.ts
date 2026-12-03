@@ -7,10 +7,10 @@ import { cloudList, cloudLoad, cloudSave, currentLogin, type Login } from './clo
 
 export type Panel = 'sales' | 'build' | 'staff' | 'finance' | 'system' | 'wms' | 'tech' | null
 export type Selection = { kind: 'rack' | 'worker' | 'truck' | 'table' | 'office' | 'dock' | 'outbound' | 'customer'; id: string } | null
-export type Placing = 'rack' | 'table' | null
+export type Placing = 'rack' | 'table' | 'cold' | null
 
 /** WMS の画面（docs/08 §7）。tab と、開いている物の id */
-export type ScreenTab = 'home' | 'inbound' | 'stock' | 'outbound' | 'work' | 'log' | 'links' | 'trace' | 'time' | 'locs' | 'picklist' | 'shipping' | 'items' | 'clients' | 'users' | 'tasks'
+export type ScreenTab = 'home' | 'inbound' | 'stock' | 'outbound' | 'work' | 'log' | 'links' | 'trace' | 'time' | 'locs' | 'picklist' | 'shipping' | 'items' | 'clients' | 'users' | 'tasks' | 'putplan' | 'profit'
 export type Screen = { tab: ScreenTab; ref?: string } | null
 
 /**

@@ -22,7 +22,8 @@ import { asnNo, carrierOf, fmtTracking, itfOf, janOf, locCode, orderNo } from '.
 import { issueLabel, keepShipped, trail, tx, wmsOn } from './trace'
 import { asrsRack, techWorks } from './tech'
 import { pickupSec } from './flow'
-import { afterShip, blockedAtPickup, onBackorder, unpack } from './office'
+import { afterShip, blockedAtPickup, checkDateReverse, onBackorder, unpack } from './office'
+import { reservedSlots, allocWhy, CLERK_WAIT, clerkPlan, dateOf, fmtC, minutesLeft, needsPlan, outMinutes, probeTemp, ruleOf, sortByRule, tempOk, zoneName, zoneOk } from './cold'
 
 /** 記録の送り元（ハンディか紙か）と送り先（WMS か紙の在庫表か） */
 function dev(s: GameState, w: Worker) {
@@ -82,7 +83,7 @@ export function dispatchWork(s: GameState): void {
 /** 今ある仕事（誰かが手をつけられるもの）があるか */
 export function hasWork(s: GameState): boolean {
   const today = dayIndex(s.time)
-  if (s.staging.some((l) => l.state === 'unchecked' || l.state === 'checked')) return true
+  if (s.staging.some((l) => l.state === 'unchecked' || (l.state === 'checked' && !l.hold))) return true
   if (s.tasks.some((t) => t.status === 'open' && t.type !== 'cycle' && t.type !== 'relocate')) return true
   return s.orders.some((o) => o.status === 'waiting' && o.dueDay <= nextBusinessDay(today + 1))
 }
@@ -118,6 +119,14 @@ function findJob(s: GameState, w: Worker, orders: Order[], skip: Set<string> = n
   const beforePickup = secOfDay(s.time) < pickupSec(s, today)
   const urgent = orders.filter((o) => o.dueDay <= today && beforePickup)
 
+  // 0. 冷凍・冷蔵の山（外に置いておける時間が短い。荷受けしたらすぐ検品して庫内へ。ADR-0058）
+  const cold = coldOn(s) ? s.staging.filter((l) => !l.ret && !skip.has(l.id) && s.skus[l.skuId]?.temp) : []
+  if (cold.length > 0) {
+    const u = cold.find((l) => l.state === 'unchecked')
+    if (u) return { id: `t${s.idSeq++}`, type: 'inspect', status: 'open', assignee: null, createdT: s.time, lotId: u.id, priority: 0 }
+    for (const lot of cold.filter((l) => l.state === 'checked' && !l.hold))
+      if (readyToPut(s, lot) && canPutaway(s, lot, w)) return { id: `t${s.idSeq++}`, type: 'putaway', status: 'open', assignee: null, createdT: s.time, lotId: lot.id, priority: 0 }
+  }
   // 1. 今日の集荷に乗せる注文
   if (urgent.length > 0) {
     const t = pickpackTask(s, w, urgent, orders)
@@ -130,7 +139,8 @@ function findJob(s: GameState, w: Worker, orders: Order[], skip: Set<string> = n
   const unchecked = s.staging.find((l) => l.state === 'unchecked' && !skip.has(l.id))
   if (unchecked) return { id: `t${s.idSeq++}`, type: 'inspect', status: 'open', assignee: null, createdT: s.time, lotId: unchecked.id, priority: 3 }
   // 4. 棚入れ
-  for (const lot of s.staging.filter((l) => l.state === 'checked' && !skip.has(l.id))) {
+  for (const lot of s.staging.filter((l) => l.state === 'checked' && !l.hold && !skip.has(l.id))) {
+    if (!readyToPut(s, lot)) continue
     if (canPutaway(s, lot, w))
       return { id: `t${s.idSeq++}`, type: 'putaway', status: 'open', assignee: null, createdT: s.time, lotId: lot.id, priority: 4 }
     if (once(s, 'full', today)) {
@@ -146,6 +156,36 @@ function findJob(s: GameState, w: Worker, orders: Order[], skip: Set<string> = n
   // 6. 棚卸・ラベル貼り（循環棚卸・AI の配置替えは、定時の中で手が空いた時だけ）
   const late = secOfDay(s.time) >= config.staff.shift.end
   return s.tasks.filter((t) => t.status === 'open' && !skip.has(t.id) && !(late && (t.type === 'cycle' || t.type === 'relocate'))).sort((a, b) => a.priority - b.priority)[0] ?? null
+}
+
+/**
+ * 事務所が指示する設定（ADR-0059）：指示が出るまで棚入れを始めない。
+ * 30 分（冷凍・冷蔵は 10 分）たっても指示がなければ、事務員が WMS の提案のまま指示を出す（全員が止まらないように）
+ */
+/** どれかの入荷に事務所の指示があるか */
+function planOn(s: GameState): boolean {
+  return s.settings.putawayPlan === 'office' || s.inbounds.some((ib) => ib.plan && ib.status !== 'done')
+}
+
+/** 冷凍冷蔵庫がある会社か（配置が変わった時だけ数え直す） */
+const coldMemo = new WeakMap<object, boolean>()
+function coldOn(s: GameState): boolean {
+  let v = coldMemo.get(s.layout.rackSpots)
+  if (v === undefined) coldMemo.set(s.layout.rackSpots, (v = s.layout.rackSpots.some((sp) => sp.zone)))
+  return v
+}
+
+function readyToPut(s: GameState, lot: StageLot): boolean {
+  if (!needsPlan(s, lot)) return true
+  const wait = s.skus[lot.skuId]?.temp ? 10 * 60 : CLERK_WAIT
+  if (s.time - (lot.checkedT ?? s.time) < wait) return false
+  clerkPlan(s, lot)
+  const ib = s.inbounds.find((x) => x.id === lot.inboundId)
+  const plan = ib?.plan?.[lot.skuId]
+  if (plan?.length) {
+    tx(s, { kind: 'alloc', who: '事務員', from: 'pc', to: 'handy', ref: lot.inboundId, table: '入庫指示', before: '指示待ち', after: plan.map((id) => locCode(s, s.slots[id])).join('・'), text: `${asnNo(lot.inboundId)} ${s.skus[lot.skuId].name}：${Math.round(wait / 60)} 分たっても指示がないので、事務員が WMS の提案のまま入庫指示を出した（${plan.map((id) => locCode(s, s.slots[id])).join('・')}）` })
+  }
+  return !!plan?.length
 }
 
 /** 今のピッキング方式。まとめ取り・トータルは WMS の「順路・まとめ取り」がある時だけ */
@@ -227,6 +267,7 @@ export function onStep(s: GameState, data: Record<string, number | string>): voi
   }
   addWorkSec(s, st)
   const task = w.taskId ? s.tasks.find((t) => t.id === w.taskId) : undefined
+  if (task && st.dur > 0) addCustSec(s, task, st.dur)
   if (task?.type === 'pickpack') addPickStat(s, task, st)
   applyEffect(s, w, st)
   nextStep(s, w)
@@ -244,6 +285,25 @@ function addPickStat(s: GameState, task: Task, st: Step): void {
   else if (st.kind === 'sort') x.sort += st.dur
   else if (st.kind === 'pack' || st.kind === 'wait') x.pack += st.dur
   else if (st.kind === 'drop') x.orders += task.orderIds?.length ?? 0
+}
+
+/** 荷主別の作業時間（荷主別の採算用）。いくつもの荷主の注文をまとめて取った時は、件数で割る */
+function addCustSec(s: GameState, task: Task, sec: number): void {
+  const m = (s.kpi.custSec ??= {})
+  if (task.lotId) {
+    const lot = s.staging.find((l) => l.id === task.lotId)
+    if (lot) m[lot.customerId] = (m[lot.customerId] ?? 0) + sec
+    return
+  }
+  if (task.orderIds?.length) {
+    const per = sec / task.orderIds.length
+    for (const id of task.orderIds) {
+      const o = orderById(s, id)
+      if (o) m[o.customerId] = (m[o.customerId] ?? 0) + per
+    }
+    return
+  }
+  if (task.customerId) m[task.customerId] = (m[task.customerId] ?? 0) + sec
 }
 
 function addWorkSec(s: GameState, st: Step): void {
@@ -318,17 +378,38 @@ function buildSteps(s: GameState, w: Worker, task: Task): Step[] | null {
         ]
       }
       const per = scanOn(s, w, 'inboundScan') ? O.inspectPerUnitScan : O.inspectPerUnit
+      const sku = s.skus[lot.skuId]
+      // 冷凍・冷蔵（ADR-0058）：品温を測る・期限が印字だけなら手で入力・壊れた箱を分ける
+      let extra = 0
+      const what: string[] = []
+      if (sku.temp) {
+        extra += config.temp.probeSec
+        what.push('品温')
+        if (lot.exp !== undefined && sku.expInCode === false) {
+          extra += config.temp.typeExpSec
+          what.push('期限を手入力')
+        }
+        if (lot.broken) {
+          extra += 30
+          what.push('破損を分ける')
+        }
+      }
       return [
-        walk(w.pos, cell, w, '入荷場へ'),
-        { kind: 'inspect', dur: dur(w, lot.actual * per), label: `検品中（${s.skus[lot.skuId].name} ${lot.cases}箱）`, skuId: lot.skuId },
+        walk(w.pos, cell, w, sku.temp ? `入荷場へ（${zoneName(sku.temp)}品・最優先）` : '入荷場へ'),
+        { kind: 'inspect', dur: dur(w, lot.actual * per + extra), label: `検品中（${sku.name} ${lot.cases}箱${what.length ? `・${what.join('・')}` : ''}）`, skuId: lot.skuId },
       ]
     }
     case 'putaway': {
       const lot = s.staging.find((l) => l.id === task.lotId)!
       const sku = s.skus[lot.skuId]
+      if (sku.temp && warmCheck(s, w, lot, '棚入れを始める時')) return null
       const withCart = s.staff.filter((x) => x.state === 'busy' && s.tasks.find((t) => t.id === x.taskId)?.type === 'putaway').length
       const cap = withCart < s.company.carts ? O.carryCasesCart : O.carryCasesNoCart
-      const dests = findPutawaySlots(s, lot, Math.min(lot.actual, cap * sku.unitsPerCase), m)
+      const want = Math.min(lot.actual, cap * sku.unitsPerCase)
+      // 事務所の入庫指示があれば、その棚から（ADR-0059）。埋まっていたら、着いてから置き場を変える
+      const ib = s.inbounds.find((x) => x.id === lot.inboundId)
+      const plan = (ib?.plan?.[lot.skuId] ?? []).map((id) => s.slots[id]).filter(Boolean)
+      const dests = plan.length ? planDests(s, lot, plan, want, m) : findPutawaySlots(s, lot, want, m)
       const room = dests.reduce((a, d) => a + d.room, 0)
       let cases = Math.min(lot.cases, cap)
       let qa = 0
@@ -347,6 +428,7 @@ function buildSteps(s: GameState, w: Worker, task: Task): Step[] | null {
       let leftA = qa
       let leftB = qb
       const used = dests.filter((_, i) => dests.slice(0, i).reduce((a, d) => a + d.room, 0) < qa)
+      const rcv = dayIndex(lot.t ?? s.time)
       for (let i = 0; i < used.length; i++) {
         const d = used[i]
         const a = Math.min(leftA, d.room)
@@ -355,8 +437,21 @@ function buildSteps(s: GameState, w: Worker, task: Task): Step[] | null {
         leftB -= b
         s.slots[d.slot.id].incoming += a
         s.slots[d.slot.id].skuId = sku.id
-        steps.push(walk(pos, d.slot.access, w, `棚へ運ぶ（${d.slot.id}）`))
-        steps.push({ kind: 'put', dur: dur(w, O.putawayPerCase * Math.max(1, Math.ceil(a / sku.unitsPerCase))), label: `棚に入れる（${d.slot.id}）`, slotId: d.slot.id, qty: a, bookQty: b, skuId: sku.id, exp: lot.exp })
+        if (d.planned) {
+          // 指示された棚へ行ってみたら埋まっていた → その場で WMS に空き棚を聞いて、置き場を変える
+          const ps = s.slots[d.planned]
+          steps.push(walk(pos, ps.access, w, `棚へ運ぶ（指示：${ps.id}）`))
+          steps.push({ kind: 'search', dur: dur(w, 25), label: `指示の棚 ${ps.id} が埋まっている → 置き場変更（WMS で空き棚を検索）` })
+          pos = ps.access
+        }
+        const zone = d.slot.zone
+        const cold = zone === 'frozen' ? config.temp.frozenWork : 1
+        steps.push(walk(pos, d.slot.access, w, `棚へ運ぶ（${d.slot.id}${zone ? `・${zoneName(zone)}庫` : ''}${plan.length && !d.planned ? '・事務所の指示' : ''}）`))
+        steps.push({
+          kind: 'put', dur: dur(w, O.putawayPerCase * Math.max(1, Math.ceil(a / sku.unitsPerCase)) * cold),
+          label: `棚に入れる（${d.slot.id}${zone === 'frozen' ? '・−22℃ の冷凍庫で防寒着' : zone ? '・冷蔵庫' : ''}）`,
+          slotId: d.slot.id, qty: a, bookQty: b, skuId: sku.id, exp: lot.exp, rcv, ...(d.planned ? { planned: d.planned } : {}), ...(lot.t !== undefined && sku.temp ? { lotT: lot.t } : {}),
+        })
         pos = d.slot.access
       }
       return steps
@@ -422,7 +517,32 @@ function canPutaway(s: GameState, lot: StageLot, w: Worker): boolean {
   return ok
 }
 
-type Dest = { slot: Slot; room: number }
+type Dest = { slot: Slot; room: number; /** 指示された棚が埋まっていて、代わりに入れる時の元の棚 */ planned?: string }
+
+/** 指示された棚の順に入れる。入らない分は、指示の棚に行ってから WMS の空き棚へ（置き場変更） */
+function planDests(s: GameState, lot: StageLot, plan: Slot[], qty: number, m: Mode): Dest[] {
+  const sku = s.skus[lot.skuId]
+  const out: Dest[] = []
+  let left = qty
+  let full: string | undefined
+  for (const sl of plan) {
+    if (left <= 0) break
+    const ok = !sl.hold && zoneOk(sku, sl) && (sl.skuId === null || sl.skuId === sku.id)
+    const room = ok ? sku.unitsPerSlot - sl.actual - sl.incoming : 0
+    if (room <= 0) {
+      full ??= sl.id
+      continue
+    }
+    out.push({ slot: sl, room })
+    left -= room
+  }
+  if (left > 0) {
+    const taken = new Set(out.map((d) => d.slot.id))
+    const more = findPutawaySlots(s, lot, left, m).filter((d) => !taken.has(d.slot.id))
+    more.forEach((d, i) => out.push(i === 0 && full ? { ...d, planned: full } : d))
+  }
+  return out
+}
 
 /** 棚入れ先。同じ商品の区画に空きがあればそこ、なければ空いている区画（帳簿上も空のもの） */
 export function findPutawaySlots(s: GameState, lot: StageLot, qty: number, _m: Mode, pre?: { bySku: Map<string, Slot[]>; empty: Slot[] }): Dest[] {
@@ -440,7 +560,8 @@ export function findPutawaySlots(s: GameState, lot: StageLot, qty: number, _m: M
     // 入れた後の期限が 2 種類までなら、奥と手前の 2 層で正しく記録できる（返品のように古い物でもよい）
     return new Set([x.exp, x.exp2, lot.exp].filter((e) => e != null)).size <= 2
   }
-  const same = (pre ? (pre.bySku.get(sku.id) ?? []) : slotList(s)).filter((x) => !x.hold && x.skuId === sku.id && x.actual + x.incoming < sku.unitsPerSlot && fits(x))
+  // 温度帯が同じ区画だけ（冷凍品は冷凍庫・常温品は常温の棚。ADR-0058）
+  const same = (pre ? (pre.bySku.get(sku.id) ?? []) : slotList(s)).filter((x) => !x.hold && x.skuId === sku.id && x.actual + x.incoming < sku.unitsPerSlot && fits(x) && zoneOk(sku, x))
   for (const x of same) {
     if (left <= 0) break
     const room = sku.unitsPerSlot - x.actual - x.incoming
@@ -448,7 +569,10 @@ export function findPutawaySlots(s: GameState, lot: StageLot, qty: number, _m: M
     left -= room
   }
   if (left > 0) {
-    const empty = (pre ? pre.empty : slotList(s)).filter((x) => !x.hold && x.skuId === null && x.actual === 0 && x.incoming === 0 && x.book === 0)
+    // 事務所がほかの入荷に指示した空き棚は使わない（予約。指示がなければ前と同じ）
+    const res = planOn(s) ? reservedSlots(s) : null
+    const mine = `${lot.inboundId}|${lot.skuId}`
+    const empty = (pre ? pre.empty : slotList(s)).filter((x) => !x.hold && x.skuId === null && x.actual === 0 && x.incoming === 0 && x.book === 0 && zoneOk(sku, x) && (!res || !res.has(x.id) || res.get(x.id) === mine))
     if (has(s, 'slotting') || has(s, 'aiSlotting')) {
       // 売れ筋ほど梱包台に近い・取りやすい段へ（ロケーション最適化の指示）
       const tx = s.tables[0]?.pos.x ?? 15
@@ -498,8 +622,8 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
           : x.bookSkuId === line.skuId && x.book - x.outgoing - (reserved[x.id] ?? 0) > 0) &&
         (!fefo || shippable(s, x, o)),
       )
-      // 期限管理：期限の近い物から出す（先に入った物から＝FEFO）
-      if (fefo) cands.sort((a, b) => (a.exp ?? 1e9) - (b.exp ?? 1e9))
+      // 期限管理：荷主のルールで並べる（FEFO＝期限の近い物から・FIFO＝先に入荷した物から。ADR-0058）
+      if (fefo) sortByRule(cands, ruleOf(s, o.customerId))
       for (const x of cands) {
         if (left <= 0) break
         const have = (m === 'analog' ? x.actual : x.book) - x.outgoing - (reserved[x.id] ?? 0)
@@ -542,7 +666,7 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
         for (const line of o.lines) {
           let left = line.qty
           const cands = (byBook.get(line.skuId) ?? []).filter((x) => !x.hold && x.bookSkuId === line.skuId && x.book - x.outgoing - (reserved[x.id] ?? 0) > 0 && (!fefo || shippable(s, x, o)))
-          if (fefo) cands.sort((a, b) => (a.exp ?? 1e9) - (b.exp ?? 1e9))
+          if (fefo) sortByRule(cands, ruleOf(s, o.customerId))
           for (const x of cands) {
             if (left <= 0) break
             const q = Math.min(x.book - x.outgoing - (reserved[x.id] ?? 0), left)
@@ -569,12 +693,14 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
   for (const o of ok) o.status = 'picking'
   for (const o of ok) {
     const where = visits.filter((v) => v.order === o).map((v) => `${locCode(s, v.slot)}×${v.qty}`).join('・')
+    // なぜその棚か（期限のある商品で、ほかにも棚がある時だけ）
+    const why = fefo ? o.lines.map((l) => allocWhy(s, o, l.skuId, visits.filter((v) => v.order === o && v.skuId === l.skuId).map((v) => v.slot), byBook.get(l.skuId) ?? [])).filter(Boolean).join(' ／ ') : ''
     tx(s, {
       kind: 'alloc', who: wmsOn(s) ? 'WMS' : '事務所', from: wmsOn(s) ? 'wms' : 'paper', to: w.scanner ? 'handy' : 'paper', ref: o.id,
       table: '受注（状態）', before: '受注', after: '引当済・ピッキング中',
-      text: `${orderNo(o.id)} を引当（${where}）→ ${w.scanner ? `${w.name}さんのハンディへ指示` : `${w.name}さんに紙のピッキングリスト`}${ok.length > 1 ? `（${ok.length}件まとめ取り）` : ''}`,
+      text: `${orderNo(o.id)} を引当（${where}）→ ${w.scanner ? `${w.name}さんのハンディへ指示` : `${w.name}さんに紙のピッキングリスト`}${ok.length > 1 ? `（${ok.length}件まとめ取り）` : ''}${why ? `。${why}` : ''}`,
     })
-    trail(o, s.time, 'alloc', w.name, `引当：${where}${ok.length > 1 ? `（${ok.length}件まとめ取り）` : ''}`)
+    trail(o, s.time, 'alloc', w.name, `引当：${where}${ok.length > 1 ? `（${ok.length}件まとめ取り）` : ''}${why ? `。${why}` : ''}`)
   }
   for (const v of visits) v.slot.outgoing += v.qty
   const tableIn = { x: s.tables[0].pos.x, z: MAIN_AISLE_Z }
@@ -643,7 +769,8 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
     }
     steps.push({ kind: 'search', dur: dur(w, search), label: m === 'analog' ? `商品を探している（${s.skus[v.skuId].name}）` : `棚番号で確認（${v.slot.id}）` })
     const pickSec = (v.order.b2b ? O.pickPerLine + config.part2.b2b.pickPerCase * Math.ceil(v.qty / s.skus[v.skuId].unitsPerCase) : O.pickPerLine + O.pickPerUnit * v.qty) + (method === 'batch' && ok.length > 1 ? BATCH_SLOT_SEC : 0)
-    steps.push({ kind: 'pick', dur: dur(w, pickSec), label: v.order.b2b ? `ケースで取る（${s.skus[v.skuId].name} ×${v.qty}）` : `ピッキング（${s.skus[v.skuId].name} ×${v.qty}）`, slotId: v.slot.id, qty: v.qty, orderId: v.order.id, skuId: v.skuId })
+    const fz = v.slot.zone === 'frozen'
+    steps.push({ kind: 'pick', dur: dur(w, fz ? Math.round(pickSec * config.temp.frozenWork) : pickSec), label: `${v.order.b2b ? `ケースで取る（${s.skus[v.skuId].name} ×${v.qty}` : `ピッキング（${s.skus[v.skuId].name} ×${v.qty}`}${v.slot.zone ? `・${zoneName(v.slot.zone)}庫${fz ? '・防寒着' : ''}` : ''}）`, slotId: v.slot.id, qty: v.qty, orderId: v.order.id, skuId: v.skuId })
     pos = v.slot.access
   }
   // 梱包台は、着いた時に空いているものを使う（空いていなければ待つ）
@@ -699,7 +826,7 @@ function claimTable(s: GameState, w: Worker): void {
     const paper = o.b2b ? b2bPaperSec(s) : 0
     steps.push({
       kind: 'pack', dur: dur(w, pack + check + label + paper),
-      label: `${has(s, 'autoPack') ? '自動梱包機で梱包' : '梱包'}（${scan ? 'バーコードで検品' : '目で検品'}${o.b2b ? (paper < 300 ? '・納品書は自動' : '・納品書を手で作成') : label ? '・送り状は自動印刷' : '・送り状を手書き'}）`,
+      label: `${has(s, 'autoPack') ? '自動梱包機で梱包' : '梱包'}${coolOf(s, o)}（${scan ? 'バーコードで検品' : '目で検品'}${o.b2b ? (paper < 300 ? '・納品書は自動' : '・納品書を手で作成') : label ? '・送り状は自動印刷' : '・送り状を手書き'}）`,
       orderId: o.id,
     })
   }
@@ -710,6 +837,12 @@ function claimTable(s: GameState, w: Worker): void {
     steps.push({ kind: 'drop', dur: dur(w, 8 * Math.max(1, steps.length - 2)), label: '出荷場に置く' })
   }
   w.steps.splice(w.stepIndex + 1, 0, ...steps)
+}
+
+/** 冷凍・冷蔵の商品が入った注文は、保冷箱に入れてクール便 */
+function coolOf(s: GameState, o: Order): string {
+  const z = o.lines.map((l) => s.skus[l.skuId]?.temp)
+  return z.includes('frozen') ? '・保冷箱でクール便（冷凍）' : z.includes('chilled') ? '・保冷箱でクール便（冷蔵）' : ''
 }
 
 function backorder(s: GameState, o: Order, why: string): void {
@@ -777,12 +910,15 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
       if (!lot) return
       if (lot.ret) return inspectReturn(s, w, lot)
       const sku = s.skus[lot.skuId]
+      if (sku.temp) coldInspect(s, w, lot)
+      if (!s.staging.includes(lot)) return
       if (scanOn(s, w, 'inboundScan')) addEffect(s, 'inboundScan', lot.actual * (O.inspectPerUnit - O.inspectPerUnitScan), lot.cases * (config.errors.countPerCase.analog - config.errors.countPerCase.wms))
       let counted = lot.actual
       for (let i = 0; i < lot.cases; i++) if (rng.chance(s, errorRate(s, w, 'count'))) counted += rng.chance(s, 0.5) ? 1 : -1
       counted = Math.max(0, counted)
       lot.book = counted
       lot.state = 'checked'
+      if (sku.temp || s.settings.putawayPlan === 'office') lot.checkedT = s.time
       s.kpi.unitsInspected += lot.actual
       {
         const scan = scanOn(s, w, 'inboundScan')
@@ -800,6 +936,7 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
       const ib = s.inbounds.find((x) => x.id === lot.inboundId)
       const line = ib?.lines.find((l) => l.skuId === lot.skuId)
       if (line) line.inspected = (line.inspected ?? 0) + counted
+      checkDateReverse(s, lot)
       if (line && line.actual < line.declared && counted === lot.actual && once(s, `short:${ib!.id}:${lot.skuId}`, 0))
         notify(s, `検品で数量不足を発見：${sku.name}（伝票 ${line.declared}個 → 実際 ${line.actual}個）。顧客に報告しました`, 'info')
       card(s, 'firstInbound')
@@ -823,6 +960,15 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
     case 'put': {
       const sl = s.slots[st.slotId!]
       const bookBefore = sl.book
+      // 先入れ先出し用：空の棚に入れた時だけ、入荷日を記録（入っている物より新しい物は手前に積まれる）
+      if (st.rcv !== undefined && (sl.actual <= 0 || sl.rcv == null)) sl.rcv = st.rcv
+      if (st.planned) {
+        const was = s.slots[st.planned]
+        tx(s, {
+          kind: 'putaway', who: w.name, ...dev(s, w), ref: sl.id, ok: false, table: '入庫指示', before: was ? locCode(s, was) : st.planned, after: locCode(s, sl),
+          text: `置き場変更：指示の棚 ${was ? locCode(s, was) : st.planned} が埋まっていた → ${locCode(s, sl)} を読んで、実際に置いた棚として登録`,
+        })
+      }
       mergeExp(sl, st.exp, st.qty!)
       sl.actual += st.qty!
       sl.incoming -= st.qty!
@@ -839,7 +985,7 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
           kind: 'putaway', who: w.name, ...dev(s, w), ref: sl.id, ok: true,
           code: w.scanner ? loc : undefined, codeKind: w.scanner ? 'code128' : undefined,
           table: `在庫（${loc}）`, before: `${bookBefore}個`, after: `${sl.book}個`,
-          text: w.scanner ? `棚番 ${loc} と商品 ${janOf(sku.id)} を読んで棚入れ：${sku.name} ${st.qty}個` : `棚 ${loc} に入れて在庫表に記入：${sku.name} ${st.qty}個`,
+          text: w.scanner ? `棚番 ${loc} と商品 ${janOf(sku.id)} を読んで棚入れ：${sku.name} ${st.qty}個${sl.zone ? `（${zoneName(sl.zone)}庫）` : ''}${st.exp != null && sku.temp ? `・期限 ${dateOf(st.exp)}` : ''}` : `棚 ${loc} に入れて在庫表に記入：${sku.name} ${st.qty}個`,
           truth: sl.book - bookBefore !== st.qty ? `帳簿は +${sl.book - bookBefore}個、実物は +${st.qty}個（${sl.book - bookBefore === 0 ? '書き忘れ' : '検品の数え間違いがそのまま'}）` : undefined,
         })
       }
@@ -885,12 +1031,97 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
   }
 }
 
+/**
+ * 冷凍・冷蔵の検品（ADR-0058）：品温を測る → 期限を読む（バーコードの (17) か、箱の印字を手で入力）→ 壊れた箱を分ける。
+ * 外に置きすぎていたら（倉庫の遅れ）、溶けた分を弁償する。
+ */
+function coldInspect(s: GameState, w: Worker, lot: StageLot): void {
+  const sku = s.skus[lot.skuId]
+  const z = sku.temp!
+  const mins = outMinutes(s, lot)
+  const c = probeTemp(z, mins, Number(lot.id.replace(/\D/g, '')) || 0)
+  const ok = tempOk(z, c)
+  tx(s, {
+    kind: 'inspect', who: w.name, ...dev(s, w), ref: lot.inboundId, ok,
+    text: `${asnNo(lot.inboundId)} ${sku.name}：品温を測った ${fmtC(c)}（${zoneName(z)}品は ${fmtC(config.temp[z].limit)} 以下）→ ${ok ? 'OK' : 'NG・温度が上がっている'}${mins > 0 ? `（荷下ろしから ${mins} 分）` : ''}`,
+  })
+  if (!ok && warmCheck(s, w, lot, '検品の時')) return
+  if (lot.exp !== undefined) {
+    const code = sku.expInCode !== false
+    const ib = s.inbounds.find((x) => x.id === lot.inboundId)
+    const line = ib?.lines.find((l) => l.skuId === lot.skuId)
+    const two = line?.exp2 !== undefined
+    tx(s, {
+      kind: 'inspect', who: w.name, ...dev(s, w), ref: lot.inboundId, ok: true,
+      code: code && w.scanner ? `(01)${itfOf(sku.id)}(17)${expCode(lot.exp)}(10)${lot.inboundId.replace(/\D/g, '')}` : undefined, codeKind: code && w.scanner ? 'gs1128' : undefined,
+      table: '入荷実績（ロット・期限）', after: dateOf(lot.exp),
+      text: `${sku.name}：賞味期限 ${dateOf(lot.exp)} を${code ? 'ケースのバーコード（GS1-128 の (17)）から読み取り' : '箱の印字を見て手で入力'}${two ? `。同じ商品で期限が 2 種類（${dateOf(line!.exp!)}・${dateOf(line!.exp2!)}）→ 期限ごとに内訳を分けて登録` : ''}`,
+    })
+  }
+  if (lot.broken && lot.broken > 0) {
+    const n = Math.min(lot.broken, lot.actual)
+    lot.actual -= n
+    lot.broken = 0
+    s.counters.unitsRemoved[lot.skuId] = (s.counters.unitsRemoved[lot.skuId] ?? 0) + n
+    const ib = s.inbounds.find((x) => x.id === lot.inboundId)
+    const line = ib?.lines.find((l) => l.skuId === lot.skuId)
+    if (line) line.damaged = (line.damaged ?? 0) + n
+    tx(s, {
+      kind: 'inspect', who: w.name, ...dev(s, w), ref: lot.inboundId, ok: false, table: '入荷実績（破損）', after: `破損 ${n}個`,
+      text: `${sku.name}：つぶれた箱が 1 箱（${n}個）→ 良品と分けて不良品の置き場へ。写真を撮って荷主に報告（運ぶ途中の破損なので倉庫の弁償ではない）`,
+    })
+    if (once(s, `broken:${lot.inboundId}`, 0)) notify(s, `🧊 ${sku.name} の入荷に、つぶれた箱がありました（${n}個）。検品で良品と分け、荷主に報告しました`, 'info')
+    if (lot.actual <= 0) dropLot(s, lot)
+  }
+}
+
+/** GS1-128 の (17) は YYMMDD */
+function expCode(d: number): string {
+  const dt = new Date(Date.UTC(config.start.date.y, config.start.date.m - 1, config.start.date.d) + d * 86400_000)
+  return `${String(dt.getUTCFullYear()).slice(2)}${String(dt.getUTCMonth() + 1).padStart(2, '0')}${String(dt.getUTCDate()).padStart(2, '0')}`
+}
+
+/** 外に置いておける時間を過ぎていたら、その山は溶けた（弁償・荷主の満足が下がる）。1 つの山で 1 回だけ */
+function warmCheck(s: GameState, w: Worker, lot: StageLot, when: string): boolean {
+  const left = minutesLeft(s, lot)
+  if (left === null || left >= 0 || lot.warm) return false
+  lot.warm = true
+  const sku = s.skus[lot.skuId]
+  const n = lot.actual
+  const loss = n * sku.value
+  s.counters.unitsRemoved[lot.skuId] = (s.counters.unitsRemoved[lot.skuId] ?? 0) + n
+  lot.actual = 0
+  lot.book = 0
+  s.kpi.coldLost = (s.kpi.coldLost ?? 0) + n
+  s.progress.incidents++
+  const c = s.customers.find((x) => x.id === lot.customerId)
+  if (c) changeSatisfaction(c, -5)
+  if (loss > 0) post(s, `${sku.name} ${n}個が温度管理の不備で溶けた（弁償）`, [['expCompensation', loss, 0], ['cash', 0, loss]], { tag: '商品の弁償' })
+  const lim = config.temp[sku.temp!].outMin
+  tx(s, {
+    kind: 'inspect', who: w.name, ...dev(s, w), ref: lot.inboundId, ok: false, table: '在庫（廃棄）', after: `廃棄 ${n}個`,
+    text: `${when}：${sku.name} ${lot.cases}箱が荷下ろしから ${outMinutes(s, lot)} 分（${zoneName(sku.temp)}品は ${lim} 分まで）外に出ていた → 温度が上がって売れない。廃棄して荷主に弁償 ${loss.toLocaleString()}円`,
+  })
+  notify(s, `🌡️ ${sku.name} が入荷場に ${outMinutes(s, lot)} 分置かれたままで溶けてしまいました。${n}個を廃棄して ${loss.toLocaleString()}円を弁償。冷凍・冷蔵品は ${lim} 分以内に庫内へ（人を空けておく・荷受けの時間を決める）`, 'bad')
+  card(s, 'coldChain')
+  dropLot(s, lot)
+  return true
+}
+
+/** 入荷場の山を片付ける（中身がなくなった時）。入荷の山が全部なくなったら、その入荷は終わり */
+function dropLot(s: GameState, lot: StageLot): void {
+  s.staging = s.staging.filter((l) => l !== lot)
+  const ib = s.inbounds.find((x) => x.id === lot.inboundId)
+  if (ib && !s.staging.some((l) => l.inboundId === ib.id)) ib.status = 'done'
+}
+
 function freeIfEmpty(sl: Slot): void {
   if (sl.actual === 0 && sl.incoming === 0) {
     sl.skuId = null
     sl.exp = null
     sl.expQty = 0
     sl.exp2 = null
+    if (sl.rcv != null) sl.rcv = null
   }
   if (sl.book <= 0) {
     sl.book = 0
@@ -937,6 +1168,7 @@ function pickEffect(s: GameState, w: Worker, st: Step): void {
     if (!forgot(s, w)) sl.book -= need
     const loc = locCode(s, sl)
     const scan = scanOn(s, w, 'pickScan')
+    if (scan) nearMiss(s, w, o, sl, st)
     tx(s, {
       kind: 'pick', who: w.name, ...dev(s, w), ref: o.id, ok: true, code: scan ? janOf(st.skuId!) : undefined, codeKind: scan ? 'ean13' : undefined,
       table: `在庫（${loc}）`, before: `${before}個`, after: `${sl.book}個`,
@@ -989,6 +1221,36 @@ function pickEffect(s: GameState, w: Worker, st: Step): void {
     w.steps = w.steps.filter((x, i) => i <= w.stepIndex || x.orderId !== o.id || x.kind === 'walk')
   }
   w.steps.splice(w.stepIndex + 1, 0, ...extra)
+}
+
+/**
+ * ハンディが止めた取り間違い（記録だけ。時間・数は変えない）：違う商品・違うロットを読むと、赤い画面とエラー音で数量が進まない。
+ * 乱数は使わない（注文と棚の番号で決める）ので、ほかの結果は変わらない
+ */
+function nearMiss(s: GameState, w: Worker, o: Order, sl: Slot, st: Step): void {
+  const h = hash(`${o.id}|${sl.id}`)
+  const sku = s.skus[st.skuId!]
+  // ロット違い：同じ棚に期限が 2 種類あって、手前の新しい方を読んだ（期限管理がある時）
+  if (has(s, 'lot') && sl.exp2 != null && sl.exp != null && h % 41 === 0) {
+    tx(s, {
+      kind: 'pick', who: w.name, ...dev(s, w), ref: o.id, ok: false, code: `(17)${expCode(sl.exp2)}`, codeKind: 'gs1128',
+      text: `ロット違い ✖ ピピッ：手前の新しい ${sku.name}（期限 ${dateOf(sl.exp2)}）を読んだ → 指示は期限 ${dateOf(sl.exp)} の物。数量は進まない → 奥の古い方を取り直して OK`,
+    })
+    return
+  }
+  if (h % 97 !== 0) return
+  const other = slotList(s).find((x) => x.rackId === sl.rackId && x.skuId && x.skuId !== st.skuId)
+  if (!other) return
+  tx(s, {
+    kind: 'pick', who: w.name, ...dev(s, w), ref: o.id, ok: false, code: janOf(other.skuId!), codeKind: 'ean13',
+    text: `商品違い ✖ ピピッ：隣の ${s.skus[other.skuId!].name} を読んだ → 注文の商品と違うので数量は進まない → ${sku.name} を読み直して OK`,
+  })
+}
+
+function hash(t: string): number {
+  let h = 2166136261
+  for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 16777619)
+  return h >>> 0
 }
 
 function packEffect(s: GameState, w: Worker, st: Step): void {

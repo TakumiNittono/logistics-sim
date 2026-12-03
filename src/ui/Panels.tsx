@@ -1,5 +1,5 @@
 /** 下のメニューから開くパネル：営業・建設設備・人材・システム（財務は Finance.tsx） */
-import { MAX_WIDTH, rowsOf } from '../sim/warehouse'
+import { MAX_WIDTH, coldSpotsFor, hasCold, rowsOf } from '../sim/warehouse'
 import { useRef, useState, type ReactNode } from 'react'
 import { maxExpansions, maxStaff } from '../sim/career'
 import { CARDS } from '../content/cards'
@@ -9,7 +9,7 @@ import { capacityHours, committedHours, mondayLoad, quote, USABLE } from '../sim
 import { cash } from '../sim/ledger'
 import { kpiView, wmsCompare } from '../sim/reports'
 import { deserialize } from '../sim/save'
-import type { BoolSetting, Customer } from '../sim/types'
+import type { BoolSetting, Customer, GameState } from '../sim/types'
 import { searchSeconds } from '../sim/work'
 import { skuCountInWarehouse, totalSlots, usedSlots } from '../sim/warehouse'
 import { Voices } from './Voices'
@@ -204,7 +204,13 @@ function QuoteCard({ c, onAccept, onDecline }: { c: Customer; onAccept: () => vo
           </div>
           <div>
             必要な区画：<b className={slotTone}>約{q.slots}区画</b>
-            <div className="text-xs text-slate-500">空いている区画 {q.freeSlots}（ラック1台＝16区画）</div>
+            <div className="text-xs text-slate-500">{c.cold ? '冷凍冷蔵庫の' : ''}空いている区画 {q.freeSlots}（ラック1台＝16区画）</div>
+            {c.cold && (
+              <div className="mt-1 rounded bg-sky-50 px-2 py-1 text-[11px] text-sky-900 ring-1 ring-sky-200">
+                🧊 冷凍・冷蔵：{[...new Set(c.skuIds.map((id) => g.skus[id].temp).filter(Boolean))].map((z) => (z === 'frozen' ? `冷凍（${config.temp.frozen.label}）` : `冷蔵（${config.temp.chilled.label}）`)).join('・')}。
+                荷下ろしから {config.temp.frozen.outMin}分（冷蔵 {config.temp.chilled.outMin}分）以内に庫内へ。{hasCold(g) ? '' : <b className="text-rose-600">冷凍冷蔵庫を建てないと契約できません</b>}
+              </div>
+            )}
           </div>
           <div className="text-xs text-slate-500">見積の期限：{fmtDate(c.expiresT)}</div>
         </div>
@@ -222,6 +228,16 @@ function QuoteCard({ c, onAccept, onDecline }: { c: Customer; onAccept: () => vo
 }
 
 // ───────────── 建設・設備 ─────────────
+
+/** 冷凍冷蔵庫の今の空き */
+function coldNow(g: GameState): string {
+  if (!hasCold(g)) return ''
+  const z = (zone: 'chilled' | 'frozen') => {
+    const all = Object.values(g.slots).filter((x) => x.zone === zone)
+    return `${zone === 'chilled' ? '冷蔵' : '冷凍'} ${all.filter((x) => x.actual > 0).length}/${all.length}区画`
+  }
+  return `今：${z('chilled')}・${z('frozen')}使用中。`
+}
 
 function BuildPanel() {
   const g = useGame((s) => s.game)!
@@ -307,6 +323,17 @@ function BuildPanel() {
         >
           <Btn small disabled={g.company.expansions >= maxExpansions(g)} onClick={() => command({ type: 'expandBack' }).ok && say('奥に増築しました。ラックで奥の場所に置けます')}>
             増築する
+          </Btn>
+        </Item>
+        <Item
+          title={E.cold.name}
+          price={E.cold.price}
+          desc={`空いているラック置き場 ${E.cold.spots} か所（横に並んだ所）に、断熱パネルの部屋を建てる。冷蔵（${config.temp.chilled.label}）${E.cold.chilled}台・冷凍（${config.temp.frozen.label}）${E.cold.spots - E.cold.chilled}台、中のラックこみ。冷凍・冷蔵の荷主（冷凍食品・乳製品・洋菓子）が来るようになる。電気代・保守で月 ${yen(E.cold.monthly)}。${coldNow(g)}`}
+          note={<><Term k="コールドチェーン" />・<Term k="品温" />・<Term k="FEFO" /></>}
+          highlight={g.career.part2 && !hasCold(g)}
+        >
+          <Btn small disabled={!g.career.part2 || !coldSpotsFor(g, E.cold.spots)} onClick={() => setPlacing('cold')}>
+            {!g.career.part2 ? '第2部から' : coldSpotsFor(g, E.cold.spots) ? '置く場所を選ぶ' : `空き ${E.cold.spots} か所が並んでいない`}
           </Btn>
         </Item>
         <Item title={E.labels.name} price={E.labels.price} desc="全部の棚に「A-3-2」のような番号を貼る。どこに何があるか記録でき、探す時間が大きく減る。貼る作業に時間がかかる。" note={<><Term k="ロケーション" />管理</>}>

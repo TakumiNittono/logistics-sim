@@ -7,8 +7,9 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { secOfDay } from '../sim/calendar'
+import { config } from '../sim/config'
 import type { GameState, Rack as RackT, Worker } from '../sim/types'
-import { BAY, BAYS, DEPTH, LEVEL_Y, parcelCell, pointOnPath, stagingCell } from '../sim/warehouse'
+import { BAY, BAYS, DEPTH, LEVEL_Y, coldRooms, coldSpotsFor, parcelCell, pointOnPath, stagingCell, type ColdRoom } from '../sim/warehouse'
 import { useGame } from '../game/store'
 import { frame } from '../game/clock'
 import { Baked } from './Baked'
@@ -68,7 +69,7 @@ function Invalidator() {
  * 以前は版番号で毎回 3D 全体を作り直していて、1 回 40〜60ms 止まっていた。
  */
 function structureKey(g: GameState): string {
-  return [g.layout.width, g.layout.back ?? 0, g.company.name, g.company.office ? 1 : 0, g.racks.map((r) => `${r.id}:${r.code}`).join(','), g.tables.map((t) => t.id).join(',')].join('|')
+  return [g.layout.width, g.layout.back ?? 0, g.company.name, g.company.office ? 1 : 0, g.company.wms, g.racks.map((r) => `${r.id}:${r.code}${r.zone ? `:${r.zone}` : ''}`).join(','), g.tables.map((t) => t.id).join(',')].join('|')
 }
 
 function SceneRoot() {
@@ -84,12 +85,13 @@ function SceneRoot() {
         <Building game={game} />
       </Baked>
       <Zones game={game} />
+      <ColdRooms game={game} />
       <RackFrames racks={game.racks} />
       <RackLabels racks={game.racks} />
       <SlotBoxes />
       <StagingBoxes />
       <Parcels />
-      <Baked k={`${game.tables.map((t) => `${t.id}@${t.pos.x},${t.pos.z}`).join()}|${game.company.office}`}>
+      <Baked k={`${game.tables.map((t) => `${t.id}@${t.pos.x},${t.pos.z}`).join()}|${game.company.office}|${game.company.wms}`}>
         {game.tables.map((t) => (
           <PackTable key={t.id} id={t.id} x={t.pos.x} z={t.pos.z} />
         ))}
@@ -120,6 +122,22 @@ function CameraRig({ width, back }: { width: number; back: number }) {
     camera.lookAt(cx, 0, cz)
     c.update()
   }, [width, back, camera])
+  // 開発中だけ：画面確認の道具からカメラを動かせるように
+  useEffect(() => {
+    if (!import.meta.env.DEV) return
+    ;(window as unknown as Record<string, unknown>).__look = (x: number, z: number, zoom: number) => {
+      const c = ref.current
+      if (!c) return
+      const dx = camera.position.x - c.target.x
+      const dy = camera.position.y - c.target.y
+      const dz = camera.position.z - c.target.z
+      c.target.set(x, 0, z)
+      camera.position.set(x + dx, dy, z + dz)
+      camera.zoom = zoom
+      camera.updateProjectionMatrix()
+      c.update()
+    }
+  }, [camera])
   return (
     <MapControls
       ref={ref}
@@ -847,11 +865,66 @@ function Office({ game }: { game: GameState }) {
         select({ kind: 'office', id: 'office' })
       }}
     >
-      {/* 低い仕切り */}
-      <mesh position={[0, 0.55, -1.8]} castShadow>
-        <boxGeometry args={[4.4, 1.1, 0.08]} />
-        <meshStandardMaterial color="#e8eef3" />
+      {/* 部屋の仕切り：腰までの壁 ＋ ガラス（中が見える）。通路側の真ん中が入口 */}
+      {[
+        [-2.15, -0.55],
+        [0.55, 2.35],
+      ].map(([a, b]) => (
+        <group key={a}>
+          <mesh position={[(a + b) / 2, 0.45, -1.85]} castShadow>
+            <boxGeometry args={[b - a, 0.9, 0.08]} />
+            <meshStandardMaterial color="#e8eef3" />
+          </mesh>
+          <mesh position={[(a + b) / 2, 1.45, -1.85]}>
+            <boxGeometry args={[b - a, 1.1, 0.03]} />
+            <meshStandardMaterial color="#bfe3f5" transparent opacity={0.28} />
+          </mesh>
+        </group>
+      ))}
+      {[-2.15, 2.35].map((x) => (
+        <group key={x}>
+          <mesh position={[x, 0.45, 0]} castShadow>
+            <boxGeometry args={[0.08, 0.9, 3.7]} />
+            <meshStandardMaterial color="#e8eef3" />
+          </mesh>
+          <mesh position={[x, 1.45, 0]}>
+            <boxGeometry args={[0.03, 1.1, 3.7]} />
+            <meshStandardMaterial color="#bfe3f5" transparent opacity={0.22} />
+          </mesh>
+        </group>
+      ))}
+      {/* 枠（上の桟と柱） */}
+      {[-2.15, -0.55, 0.55, 2.35].map((x) => (
+        <mesh key={x} position={[x, 1.0, -1.85]}>
+          <boxGeometry args={[0.06, 2.0, 0.06]} />
+          <meshStandardMaterial color="#94a3b8" />
+        </mesh>
+      ))}
+      <mesh position={[0.1, 2.02, -1.85]}>
+        <boxGeometry args={[4.56, 0.06, 0.06]} />
+        <meshStandardMaterial color="#94a3b8" />
       </mesh>
+      {/* 複合機（入庫指示・ピッキングリストを印刷） */}
+      <group position={[-1.75, 0, 1.2]}>
+        <mesh position={[0, 0.45, 0]} castShadow>
+          <boxGeometry args={[0.6, 0.9, 0.5]} />
+          <meshStandardMaterial color="#e5e7eb" />
+        </mesh>
+        <mesh position={[0, 0.93, 0.05]}>
+          <boxGeometry args={[0.5, 0.06, 0.35]} />
+          <meshStandardMaterial color="#64748b" />
+        </mesh>
+        <mesh position={[0, 0.97, 0.05]}>
+          <boxGeometry args={[0.3, 0.02, 0.21]} />
+          <meshStandardMaterial color="#ffffff" />
+        </mesh>
+      </group>
+      {/* ホワイトボード（今日の入荷・冷凍は最優先） */}
+      <mesh position={[2.3, 1.3, 0.2]} rotation-y={-Math.PI / 2}>
+        <boxGeometry args={[1.6, 0.9, 0.04]} />
+        <meshStandardMaterial color="#f8fafc" />
+      </mesh>
+      {game.company.wms === 'active' && <Clerk />}
       {[-1, 1].map((dx) => (
         <group key={dx} position={[dx, 0, -0.3]}>
           <mesh position={[0, 0.74, 0]} castShadow receiveShadow>
@@ -892,6 +965,171 @@ function Office({ game }: { game: GameState }) {
           <meshStandardMaterial color={P.leaf2} flatShading />
         </mesh>
       </group>
+    </group>
+  )
+}
+
+/** 事務員（座って WMS の入庫指示・要対応を見ている）。動かないので焼き込む */
+function Clerk() {
+  return (
+    <group position={[-1, 0, 0.32]}>
+      {/* 脚（座っている） */}
+      <mesh position={[0, 0.5, -0.12]}>
+        <boxGeometry args={[0.3, 0.12, 0.42]} />
+        <meshStandardMaterial color="#334155" />
+      </mesh>
+      {/* 胴（事務服） */}
+      <mesh position={[0, 0.82, 0.05]} castShadow>
+        <boxGeometry args={[0.36, 0.5, 0.22]} />
+        <meshStandardMaterial color="#7c9cc4" />
+      </mesh>
+      {/* 頭と髪 */}
+      <mesh position={[0, 1.2, 0.03]} castShadow>
+        <sphereGeometry args={[0.13, 12, 10]} />
+        <meshStandardMaterial color="#f1c9a5" />
+      </mesh>
+      <mesh position={[0, 1.25, 0.07]}>
+        <sphereGeometry args={[0.135, 12, 10]} />
+        <meshStandardMaterial color="#3f2d22" />
+      </mesh>
+      {/* 腕（キーボードへ） */}
+      {[-0.2, 0.2].map((x) => (
+        <mesh key={x} position={[x, 0.82, -0.15]} rotation-x={-1.1}>
+          <boxGeometry args={[0.08, 0.36, 0.08]} />
+          <meshStandardMaterial color="#7c9cc4" />
+        </mesh>
+      ))}
+    </group>
+  )
+}
+
+/** 冷凍冷蔵庫（ADR-0058）：腰までの断熱パネル ＋ 上は霜のついた透明の壁（中の棚が見えるように）。ラックの前の通路には、ビニールのカーテン */
+function ColdRooms({ game }: { game: GameState }) {
+  const rooms = coldRooms(game.layout)
+  const key = rooms.map((r) => `${r.zone}${r.x0},${r.z0},${r.x1}`).join('|')
+  if (rooms.length === 0) return null
+  return (
+    <>
+      <Baked k={key}>
+        {rooms.map((r) => (
+          <ColdShell key={`${r.x0},${r.z0}`} r={r} />
+        ))}
+      </Baked>
+      {rooms.map((r) => (
+        <ColdGlass key={`g${r.x0},${r.z0}`} r={r} />
+      ))}
+    </>
+  )
+}
+
+const COLD_H = 2.7
+const coldGaps = (r: ColdRoom): [number, number][] => r.spots.map((sp) => [sp.pos.x + 0.6, sp.pos.x + 1.4])
+function wallSegs(x0: number, x1: number, gaps: [number, number][]): [number, number][] {
+  const out: [number, number][] = []
+  let x = x0
+  for (const [a, b] of gaps) {
+    if (a > x) out.push([x, a])
+    x = Math.max(x, b)
+  }
+  if (x < x1) out.push([x, x1])
+  return out
+}
+
+function ColdShell({ r }: { r: ColdRoom }) {
+  const floor = r.zone === 'frozen' ? '#c7d2fe' : '#cfe8f7'
+  const panel = '#f1f5f9'
+  const segs = wallSegs(r.x0, r.x1, coldGaps(r))
+  const zc = (r.z0 + r.z1) / 2
+  const len = r.z1 - r.z0
+  return (
+    <group>
+      <mesh position={[(r.x0 + r.x1) / 2, 0.011, zc]} rotation-x={-Math.PI / 2} receiveShadow>
+        <planeGeometry args={[r.x1 - r.x0, len]} />
+        <meshStandardMaterial color={floor} roughness={0.6} />
+      </mesh>
+      {/* 左右の壁 */}
+      {[r.x0, r.x1].map((x) => (
+        <mesh key={x} position={[x, 0.5, zc]} castShadow>
+          <boxGeometry args={[0.12, 1.0, len]} />
+          <meshStandardMaterial color={panel} />
+        </mesh>
+      ))}
+      {/* 手前・奥の壁（通路の所は開ける） */}
+      {[r.z0, r.z1].flatMap((z) =>
+        segs.map(([a, b]) => (
+          <mesh key={`${z}${a}`} position={[(a + b) / 2, 0.5, z]} castShadow>
+            <boxGeometry args={[b - a, 1.0, 0.12]} />
+            <meshStandardMaterial color={panel} />
+          </mesh>
+        )),
+      )}
+      {/* 柱と上の枠 */}
+      {[r.x0, r.x1].flatMap((x) =>
+        [r.z0, r.z1].map((z) => (
+          <mesh key={`${x}${z}`} position={[x, COLD_H / 2, z]}>
+            <boxGeometry args={[0.12, COLD_H, 0.12]} />
+            <meshStandardMaterial color="#cbd5e1" />
+          </mesh>
+        )),
+      )}
+      {[r.z0, r.z1].map((z) => (
+        <mesh key={z} position={[(r.x0 + r.x1) / 2, COLD_H, z]}>
+          <boxGeometry args={[r.x1 - r.x0, 0.1, 0.12]} />
+          <meshStandardMaterial color="#cbd5e1" />
+        </mesh>
+      ))}
+      {[r.x0, r.x1].map((x) => (
+        <mesh key={x} position={[x, COLD_H, zc]}>
+          <boxGeometry args={[0.12, 0.1, len]} />
+          <meshStandardMaterial color="#cbd5e1" />
+        </mesh>
+      ))}
+      {/* 冷却機（奥の壁の上） */}
+      <mesh position={[(r.x0 + r.x1) / 2, COLD_H + 0.25, r.z0 + 0.3]} castShadow>
+        <boxGeometry args={[Math.min(1.6, r.x1 - r.x0 - 0.4), 0.4, 0.5]} />
+        <meshStandardMaterial color="#94a3b8" metalness={0.3} />
+      </mesh>
+    </group>
+  )
+}
+
+function ColdGlass({ r }: { r: ColdRoom }) {
+  const frozen = r.zone === 'frozen'
+  const tint = frozen ? '#a5b4fc' : '#bae6fd'
+  const zc = (r.z0 + r.z1) / 2
+  const len = r.z1 - r.z0
+  const segs = wallSegs(r.x0, r.x1, coldGaps(r))
+  const sign = useMemo(() => labelTexture(frozen ? '❄ 冷凍 −22℃' : '冷蔵 3℃', '#ffffff', frozen ? 'rgba(67,56,202,0.95)' : 'rgba(14,165,233,0.95)', 56), [frozen])
+  return (
+    <group>
+      {[r.x0, r.x1].map((x) => (
+        <mesh key={x} position={[x, 1.0 + (COLD_H - 1.0) / 2, zc]}>
+          <boxGeometry args={[0.04, COLD_H - 1.0, len]} />
+          <meshStandardMaterial color={tint} transparent opacity={0.18} depthWrite={false} />
+        </mesh>
+      ))}
+      {[r.z0, r.z1].flatMap((z) =>
+        segs.map(([a, b]) => (
+          <mesh key={`${z}${a}`} position={[(a + b) / 2, 1.0 + (COLD_H - 1.0) / 2, z]}>
+            <boxGeometry args={[b - a, COLD_H - 1.0, 0.04]} />
+            <meshStandardMaterial color={tint} transparent opacity={0.18} depthWrite={false} />
+          </mesh>
+        )),
+      )}
+      {/* 通路の入口のビニールカーテン */}
+      {coldGaps(r).flatMap(([a, b]) =>
+        [r.z0, r.z1].map((z) => (
+          <mesh key={`${a}${z}`} position={[(a + b) / 2, (COLD_H - 0.2) / 2, z]}>
+            <boxGeometry args={[b - a, COLD_H - 0.2, 0.02]} />
+            <meshStandardMaterial color="#e0f2fe" transparent opacity={0.35} depthWrite={false} />
+          </mesh>
+        )),
+      )}
+      {/* 看板（手前の上） */}
+      <mesh position={[(r.x0 + r.x1) / 2, COLD_H + 0.35, r.z1 + 0.08]}>
+        <planeGeometry args={[sign.image.width / 170, sign.image.height / 170]} />
+        <meshBasicMaterial map={sign} transparent />
+      </mesh>
     </group>
   )
 }
@@ -1098,6 +1336,7 @@ function Placement() {
   const say = useGame((s) => s.say)
   const [hover, setHover] = useState<string | null>(null)
   if (!placing) return null
+  if (placing === 'cold') return <ColdPlacement />
   const spots = placing === 'rack' ? game.layout.rackSpots : game.layout.tableSpots
   return (
     <group>
@@ -1133,6 +1372,55 @@ function Placement() {
             </mesh>
           )
         })}
+    </group>
+  )
+}
+
+/** 冷凍冷蔵庫を建てる場所を選ぶ：右へ 4 か所並んで空いている所の、左端を押す */
+function ColdPlacement() {
+  const game = useGame((s) => s.game)!
+  const command = useGame((s) => s.command)
+  const setPlacing = useGame((s) => s.setPlacing)
+  const say = useGame((s) => s.say)
+  const [hover, setHover] = useState<string | null>(null)
+  const n = config.equipment.cold.spots
+  const starts = game.layout.rackSpots.filter((sp) => !sp.used && coldSpotsFor(game, n, sp.id))
+  const lit = new Set(hover ? (coldSpotsFor(game, n, hover) ?? []).map((sp) => sp.id) : [])
+  const free = game.layout.rackSpots.filter((sp) => !sp.used)
+  return (
+    <group>
+      {free.map((sp) => {
+        const ok = starts.includes(sp)
+        const on = lit.has(sp.id)
+        return (
+          <mesh
+            key={sp.id}
+            position={[sp.pos.x, RACK_H / 2, sp.pos.z]}
+            onPointerOver={(e) => {
+              e.stopPropagation()
+              if (!ok) return
+              setHover(sp.id)
+              document.body.style.cursor = 'pointer'
+            }}
+            onPointerOut={() => {
+              setHover(null)
+              document.body.style.cursor = ''
+            }}
+            onClick={(e) => {
+              e.stopPropagation()
+              if (!ok) return
+              const r = command({ type: 'buildCold', spotId: sp.id })
+              if (r.ok) {
+                say('冷凍冷蔵庫を建てました')
+                setPlacing(null)
+              }
+            }}
+          >
+            <boxGeometry args={[RACK_DEPTH, RACK_H, RACK_LEN]} />
+            <meshStandardMaterial color={on ? (lit.size && [...lit].indexOf(sp.id) >= config.equipment.cold.chilled ? '#6366f1' : '#38bdf8') : ok ? '#93c5fd' : '#cbd5e1'} transparent opacity={on ? 0.75 : ok ? 0.4 : 0.15} />
+          </mesh>
+        )
+      })}
     </group>
   )
 }

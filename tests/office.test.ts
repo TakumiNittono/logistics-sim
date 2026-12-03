@@ -88,6 +88,8 @@ describe('事務所の仕事（例外処理）', () => {
     expect(openItems(s).includes(it)).toBe(false) // まだ気づいていない
     advanceTo(s, it.visibleT + 1)
     expect(openItems(s).includes(it)).toBe(true)
+    // 注文の少ない荷主だと 90 分で 1 件も来ないことがある（期限の 2 時間の中で待つ）
+    for (let i = 0; i < 3 && it.held!.length === 0; i++) advanceTo(s, s.time + 30 * 60)
     const held = it.held!.length
     expect(held).toBeGreaterThan(0)
     expect(s.orders.some((o) => it.held!.includes(o))).toBe(false)

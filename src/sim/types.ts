@@ -36,7 +36,10 @@ export type GameEvent = { t: number; seq: number; kind: EventKind; data?: Record
 
 export type Phase = 'setup' | 'running' | 'shortage' | 'bankrupt'
 
-export type Spot = { id: string; pos: Vec2; used: boolean }
+/** 温度帯：冷蔵（0〜10℃）・冷凍（−18℃ 以下）。何もなければ常温（ADR-0058） */
+export type Zone = 'chilled' | 'frozen'
+
+export type Spot = { id: string; pos: Vec2; used: boolean; /** 冷凍冷蔵庫の中の場所 */ zone?: Zone }
 
 export type Layout = {
   width: number
@@ -80,9 +83,13 @@ export type Slot = {
   outgoing: number
   /** 在庫差異の承認待ち（引当・棚入れを止める＝ロケーションロック） */
   hold?: boolean
+  /** 温度帯（冷凍冷蔵庫の中の区画だけ） */
+  zone?: Zone
+  /** 入っている物のうち、いちばん古い物を入荷した日（日の番号）。先入れ先出し（FIFO）で使う */
+  rcv?: number | null
 }
 
-export type Rack = { id: string; spotId: string; pos: Vec2; code: string; slotIds: string[] }
+export type Rack = { id: string; spotId: string; pos: Vec2; code: string; slotIds: string[]; zone?: Zone }
 
 export type Table = { id: string; spotId: string; pos: Vec2; busyBy: string | null }
 
@@ -99,6 +106,10 @@ export type Sku = {
   /** 出荷の出やすさ（重み） */
   weight: number
   color: string
+  /** 温度帯（冷蔵・冷凍の商品だけ） */
+  temp?: Zone
+  /** 期限がケースのバーコード（GS1-128 の (17)）に入っている。false＝箱の印字を見て手で入力。未設定は前からの商品 */
+  expInCode?: boolean
 }
 
 export type CustomerStatus = 'prospect' | 'active' | 'ended' | 'declined' | 'expired'
@@ -143,9 +154,21 @@ export type Customer = {
   returnRate?: number
   /** 返品処理の単価（1個） */
   returnFee?: number
+  /** 引当のルール：先に入荷した物から（FIFO）／期限の早い物から（FEFO・既定）。期限管理がある時だけ効く */
+  rule?: 'fifo' | 'fefo'
+  /** 冷凍・冷蔵の荷主 */
+  cold?: boolean
 }
 
-export type InboundLine = { skuId: string; cases: number; declared: number; actual: number; exp?: number; /** 検品で数えた数（WMS の検品数） */ inspected?: number }
+export type InboundLine = {
+  skuId: string; cases: number; declared: number; actual: number; exp?: number; /** 検品で数えた数（WMS の検品数） */ inspected?: number
+  /** 期限が 2 種類混ざって届く時の、もう 1 つの期限（後ろの箱） */
+  exp2?: number
+  /** 届いた時に壊れていた箱（中の個数）。届く前は誰も知らない */
+  broken?: number
+  /** 検品で見つけて分けた破損の個数 */
+  damaged?: number
+}
 
 export type Inbound = {
   id: string
@@ -154,6 +177,10 @@ export type Inbound = {
   arriveT: number
   status: 'scheduled' | 'arrived' | 'unloaded' | 'done'
   initial: boolean
+  /** 事務所の入庫指示：商品ごとに、どの棚に入れるか（ADR-0059） */
+  plan?: Record<string, string[]>
+  /** 誰が指示したか（you：自分で・clerk：事務員・wms：WMS の提案のまま） */
+  planBy?: Record<string, 'you' | 'clerk' | 'wms'>
 }
 
 /** 入荷場に置かれた箱の山（1行＝1 SKU） */
@@ -168,6 +195,8 @@ export type StageLot = {
   /** 検品で数えた個数（帳簿。検品前は null）のうち、まだ棚に運んでいない分 */
   book: number | null
   state: 'unchecked' | 'checking' | 'checked' | 'moving'
+  /** 事務所の確認待ちで止めている（日付逆転・ADR-0061）。要対応の id */
+  hold?: string
   /** 入荷場での置き場の番号（見た目用） */
   cell: number
   /** 期限（日の番号） */
@@ -176,6 +205,12 @@ export type StageLot = {
   ret?: boolean
   /** 入荷場に置かれた時刻 */
   t?: number
+  /** 検品が済んだ時刻（入庫指示の待ち時間） */
+  checkedT?: number
+  /** 届いた時に壊れていた個数（検品で見つけて分ける） */
+  broken?: number
+  /** 外に置きすぎて温度が上がった（弁償済み） */
+  warm?: boolean
 }
 
 export type OrderLine = { skuId: string; qty: number }
@@ -318,6 +353,12 @@ export type Step = {
   bookQty?: number
   /** 期限（棚に入れる物の） */
   exp?: number
+  /** 棚に入れる物を入荷した日（FIFO 用） */
+  rcv?: number
+  /** 事務所が指示した棚（実際に入れる棚と違う＝置き場変更） */
+  planned?: string
+  /** 入荷場に置かれた時刻（冷凍・冷蔵の温度の管理） */
+  lotT?: number
 }
 
 export type WorkerKind = 'founder' | 'fulltime' | 'parttime'
@@ -472,6 +513,8 @@ export type Kpi = {
   returnsDone?: number
   returnsLost?: number
   expired?: number
+  /** 冷凍・冷蔵の商品で、外に置きすぎて溶けた（廃棄した）個数 */
+  coldLost?: number
   expiryComplaints?: number
   b2bOrders?: number
   b2bRejected?: number
@@ -481,6 +524,15 @@ export type Kpi = {
   waitSec?: number
   /** 荷主の在庫切れ（補充待ち）で遅れた出荷。倉庫のせいではないので満足度は下げない */
   lateSupplier?: number
+  /** 荷主ごとの作業時間（秒）。荷主別の採算に使う（ADR-0060） */
+  custSec?: Record<string, number>
+}
+
+/** 1 か月の、荷主ごとの請求の内訳と作業時間（荷主別の採算・ADR-0060） */
+export type ClientMonth = {
+  rev: Partial<Record<WorkRecord['kind'], number>>
+  qty: Partial<Record<WorkRecord['kind'], number>>
+  sec: number
 }
 
 export type WmsModuleId =
@@ -504,6 +556,8 @@ export type MonthStat = {
   accuracy?: number
   revenue?: number
   profit?: number
+  /** 荷主ごとの請求の内訳と作業時間（ADR-0060。古い月にはない） */
+  clients?: Record<string, ClientMonth>
 }
 
 export type WmsState = {
@@ -597,6 +651,8 @@ export type Settings = {
   pickMethod?: PickMethod
   /** まとめ取り・トータルで、一度に何件の注文を取るか */
   batchSize?: number
+  /** 棚入れ先の決め方：WMS が自動で決める（既定）／事務所が指示する（ADR-0059） */
+  putawayPlan?: 'wms' | 'office'
 }
 
 export type Command =
@@ -637,6 +693,10 @@ export type Command =
   | { type: 'splitOrder'; orderId: string }
   | { type: 'countSlot'; slotId: string }
   | { type: 'manualImport'; customerId: string }
+  | { type: 'buildCold'; spotId?: string }
+  | { type: 'planPutaway'; inboundId: string; skuId: string; slotIds: string[] }
+  | { type: 'putawayMode'; mode: 'wms' | 'office' }
+  | { type: 'allocRule'; customerId: string; rule: 'fifo' | 'fefo' }
 
 export type GameState = {
   version: number

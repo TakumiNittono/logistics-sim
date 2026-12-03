@@ -8,8 +8,9 @@ import { fmtTime } from '../../sim/calendar'
 import { orderNo } from '../../sim/codes'
 import { choicesOf, LESSON, type OfficeItem, openItems, title } from '../../sim/office'
 import type { GameState } from '../../sim/types'
+import { dateOf } from '../../sim/cold'
 
-const ICON: Record<OfficeItem['kind'], string> = { importError: '📥', linkDown: '🔌', cancelReq: '✋', allocShort: '📦', adjust: '🧮', labelError: '🏷️' }
+const ICON: Record<OfficeItem['kind'], string> = { importError: '📥', linkDown: '🔌', cancelReq: '✋', allocShort: '📦', adjust: '🧮', labelError: '🏷️', dateRev: '📅', recall: '🚨' }
 const WHAT: Record<OfficeItem['kind'], string> = {
   importError: '通販サイトから届いた注文データの商品コードが、WMS の商品マスタにありません。このままでは引当もピッキングもできず、注文は止まったままです。',
   linkDown: 'いつもなら 1 時間に何件も来る注文が、しばらく 1 件も来ていません。エラーは出ていません。通販サイトと WMS のつながり（API 連携）が止まっているようです。',
@@ -17,6 +18,8 @@ const WHAT: Record<OfficeItem['kind'], string> = {
   allocShort: '帳簿の在庫が足りず、引当できない（出荷に回せない）注文があります。荷主の在庫切れです。倉庫だけでは決められないので、荷主に相談します。',
   adjust: '循環棚卸で数えたら、帳簿と棚の数が違う区画がありました。帳簿を直す（在庫調整）には承認が要ります。承認までその区画は引当・棚入れを止めています（ロケーションロック）。',
   labelError: '梱包は済んだのに、運送会社のシステムが送り状を受け付けません。住所に番地がないためです。送り状がない荷物は集荷に積めません。',
+  dateRev: '検品で期限を読んだら、いま棚にある同じ商品より期限が古い物が届いていました（日付逆転）。棚に入れると、次にお店へ届く物の日付が前より古くなります。WMS がこの山の棚入れを止めています。',
+  recall: '荷主から「この期限のロットに異物が入っているかもしれない。出荷を止めて、どこに送ったか教えて」と連絡が来ました。急いで止めないと、対象の商品がお客さんに出ていきます。',
 }
 
 function left(g: GameState, t: number): string {
@@ -153,6 +156,21 @@ function Detail({ g, it, onOrder }: { g: GameState; it: OfficeItem; onOrder: (id
           </button>
         ))}
         {it.orderIds!.length > 12 && <span>ほか {it.orderIds!.length - 12} 件</span>}
+      </div>
+    )
+  if (it.kind === 'dateRev')
+    return (
+      <div className="rounded bg-slate-50 p-2 font-mono text-[11px]">
+        <div>届いた物の期限：<b className="text-rose-700">{dateOf(it.lotExp!)}</b>　／　棚にある一番新しい期限：<b>{dateOf(it.shelfExp!)}</b></div>
+        <div className="text-slate-500">この山は入荷場で止めています（棚入れしない）</div>
+      </div>
+    )
+  if (it.kind === 'recall')
+    return (
+      <div className="rounded bg-slate-50 p-2 font-mono text-[11px]">
+        <div>対象：{g.skus[it.skuId!]?.name}　期限 <b className="text-rose-700">{dateOf(it.lotExp!)}</b> のロット</div>
+        <div>このロットがある棚：{it.slots!.map((x) => x.id).join('・')}（{it.slots!.reduce((a, x) => a + x.counted, 0)} 個）</div>
+        <div className="text-slate-500">この 30 日にこの商品を送った出荷：{it.shippedN} 件</div>
       </div>
     )
   if (it.kind === 'adjust')
