@@ -22,6 +22,7 @@ import { asnNo, carrierOf, fmtTracking, itfOf, janOf, locCode, orderNo } from '.
 import { issueLabel, keepShipped, trail, tx, wmsOn } from './trace'
 import { asrsRack, techWorks } from './tech'
 import { pickupSec } from './flow'
+import { allocByOffice, clerkAllocate, released } from './alloc'
 import { afterShip, blockedAtPickup, checkDateReverse, onBackorder, unpack } from './office'
 import { reservedSlots, allocWhy, CLERK_WAIT, clerkPlan, dateOf, fmtC, minutesLeft, needsPlan, outMinutes, probeTemp, ruleOf, sortByRule, tempOk, zoneName, zoneOk } from './cold'
 
@@ -102,6 +103,8 @@ export const JOB_RULES = [
 function idleWhy(s: GameState, orders: Order[]): string {
   const waiting = orders.filter((o) => o.status === 'waiting').length
   const picking = s.tasks.filter((t) => t.type === 'pickpack' && t.status === 'active').length
+  const notRel = allocByOffice(s) ? s.orders.filter((o) => o.status === 'waiting' && !o.rel).length : 0
+  if (waiting === 0 && notRel > 0) return `手待ち：注文 ${notRel} 件が事務所の「引当」待ち（WMS → 受注一覧・引当で引当ボタンを押すと動ける）`
   if (waiting > 0 && picking >= s.tables.length + 1)
     return `手待ち：注文 ${waiting} 件あるが、梱包台 ${s.tables.length} 台が埋まっている（ピッキングは台数＋1 人まで）→ 梱包台を増やせば動ける`
   if (waiting > 0) return `手待ち：注文 ${waiting} 件あるが、今は取れない（ほかの人が同じ棚へ行っている）`
@@ -116,7 +119,7 @@ export function hasWork(s: GameState): boolean {
   const today = dayIndex(s.time)
   if (s.staging.some((l) => l.state === 'unchecked' || (l.state === 'checked' && !l.hold))) return true
   if (s.tasks.some((t) => t.status === 'open' && t.type !== 'cycle' && t.type !== 'relocate')) return true
-  return s.orders.some((o) => o.status === 'waiting' && o.dueDay <= nextBusinessDay(today + 1))
+  return s.orders.some((o) => o.status === 'waiting' && o.dueDay <= nextBusinessDay(today + 1) && released(s, o))
 }
 
 function freeTable(s: GameState) {
@@ -140,8 +143,10 @@ export function buyBoxes(s: GameState, packs: number): void {
 }
 
 function waitingOrders(s: GameState): Order[] {
+  clerkAllocate(s)
+  const office = allocByOffice(s)
   return s.orders
-    .filter((o) => o.status === 'waiting')
+    .filter((o) => o.status === 'waiting' && (!office || o.rel))
     .sort((a, b) => a.dueDay - b.dueDay || a.receivedT - b.receivedT)
 }
 

@@ -19,7 +19,7 @@ export const STUCK: Phase[] = ['backorder', 'hold', 'stop']
 
 export const PHASE: Record<Phase, { icon: string; label: string; short: string; hint: string; color: string }> = {
   waiting: { icon: '🧾', label: '受注（引当待ち）', short: '引当待ち', hint: '注文データは届いた。まだ在庫を押さえておらず、誰も取りに行っていない', color: 'bg-slate-100 text-slate-700' },
-  alloc: { icon: '🔒', label: '引当済（これから取る）', short: '引当済', hint: '「この棚のこの在庫はこの注文の分」と押さえ、作業員に指示が出た。棚へ向かっている', color: 'bg-sky-100 text-sky-800' },
+  alloc: { icon: '🔒', label: '引当済（これから取る）', short: '引当済', hint: '「この棚のこの在庫はこの注文の分」と押さえ、作業員に指示が出た。手の空いた人が棚へ向かう', color: 'bg-sky-100 text-sky-800' },
   pick: { icon: '🚶', label: 'ピッキング中', short: 'ピッキング', hint: '作業員が棚を回って商品を取っている', color: 'bg-cyan-100 text-cyan-800' },
   table: { icon: '⏳', label: '梱包待ち・仕分け', short: '梱包待ち', hint: '全部取り終わった。梱包台へ運ぶ・台が空くのを待つ・注文ごとに分ける・自分の番を待つ', color: 'bg-amber-100 text-amber-800' },
   pack: { icon: '🔎', label: '検品・梱包中', short: '検品・梱包', hint: '注文と商品が合っているか確かめ、箱に入れて送り状を貼っている', color: 'bg-violet-100 text-violet-800' },
@@ -46,6 +46,8 @@ export function jobsByOrder(s: GameState): Map<string, Job> {
  * ハンディを持っていない人（紙のリスト）の作業は、引当した後の細かい工程が見えない。
  */
 export function phaseOf(o: Order, job?: Job, office = false): Phase {
+  // 事務所が引当ボタンで引当した注文は、まだ誰も取りに行っていなくても「引当済」
+  if (o.status === 'waiting' && o.rel) return 'alloc'
   if (o.status === 'shipped' || o.status === 'backorder' || o.status === 'waiting') return o.status
   if (o.stop) return 'stop'
   if (o.hold) return 'hold'

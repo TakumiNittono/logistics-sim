@@ -25,6 +25,7 @@ import type { Command, GameEvent, GameState } from './types'
 import { buyTech, stopTech } from './tech'
 import { MAX_WIDTH, buildLayout, coldSpotsFor, hasCold, makeRack, orderById, rebuildLayout, rowsOf } from './warehouse'
 import { forgetReserved, planCheck } from './cold'
+import { allocByOffice, allocate } from './alloc'
 import { buyBoxes, complaint, dispatchWork, onStep, pickup } from './work'
 import { act, cancelFromList, manualImport, markSeen, onOfficeEvent, orderCount, splitOrder } from './office'
 
@@ -499,6 +500,21 @@ function apply(s: GameState, cmd: Command): Result {
       s.settings.putawayPlan = cmd.mode
       dispatchWork(s)
       return ok
+    }
+    case 'allocMode': {
+      if (cmd.mode === 'office' && s.company.wms !== 'active') return ng('引当ボタンは WMS が稼働してから使えます')
+      s.settings.allocPlan = cmd.mode
+      // 切り替えた時に、もう引当待ちの注文は「事務所の引当待ち」にそろえる
+      for (const o of s.orders) if (o.status === 'waiting' || o.status === 'backorder') o.rel = false
+      dispatchWork(s)
+      return ok
+    }
+    case 'allocate': {
+      if (!allocByOffice(s)) return ng('今は WMS が自動で引当しています（受注一覧の上で「事務所が引当ボタンを押す」にすると使えます）')
+      const r = allocate(s, cmd.orderIds, 'あなた（事務所の PC）')
+      if (r.ok + r.short.length === 0) return ng('引当待ちの注文がありません')
+      dispatchWork(s)
+      return { ok: true, msg: `引当 ${r.ok} 件${r.short.length ? `・在庫不足で欠品 ${r.short.length} 件（入荷したら自動で引当し直す）` : ''}` }
     }
     case 'allocRule': {
       const c = s.customers.find((x) => x.id === cmd.customerId)

@@ -289,10 +289,11 @@ function Home({ g }: { g: GameState }) {
     <div className="space-y-4">
       <div className="grid grid-cols-4 gap-3">
         <Card title="今日の入荷予定" value={ibToday.length} sub={`検品待ち ${g.staging.filter((l) => l.state === 'unchecked').length}山`} onClick={() => open('inbound')} />
-        <Card title="出荷待ち（未引当）" value={st('waiting')} sub={`ピッキング中 ${st('picking')}`} onClick={() => open('outbound')} />
+        <Card title="出荷待ち（未引当）" value={g.orders.filter((o) => o.status === 'waiting' && !o.rel).length} sub={`ピッキング中 ${st('picking')}`} onClick={() => open('outbound')} />
         <Card title="梱包済・集荷待ち" value={st('packed')} sub={`今日の出荷 ${shippedToday}件`} tone="good" onClick={() => open('outbound')} />
         <Card title="欠品" value={st('backorder')} tone={st('backorder') ? 'bad' : undefined} sub="在庫が足りず止まっている注文" onClick={() => open('outbound')} />
       </div>
+      {g.company.wms === 'active' && <MyOps g={g} />}
       <div className="grid grid-cols-2 gap-3">
         <div className="rounded-lg bg-white p-3 ring-1 ring-slate-300">
           <b className="text-sm">作業員</b>
@@ -328,6 +329,40 @@ function Home({ g }: { g: GameState }) {
         </div>
       </div>
       <p className="text-xs text-slate-500">ヒント：「🔬 裏側を見る」をオンにすると、WMS が知らない本当のこと（数え間違い・取り間違い・書き忘れ）が赤で出ます。WMS がない時ほど、帳簿と本当がずれていきます。</p>
+    </div>
+  )
+}
+
+/** あなたが WMS で押せる操作（どの画面の、どのボタンか） */
+function MyOps({ g }: { g: GameState }) {
+  const open = useGame((s) => s.openScreen)
+  const viewer = useGame((s) => s.viewer)
+  if (viewer.kind !== 'owner' && viewer.kind !== 'office') return null
+  const notRel = g.orders.filter((o) => o.status === 'waiting' && !o.rel).length
+  const putWait = g.staging.filter((l) => l.state === 'checked' && !l.ret).length
+  const ops: { tab: Parameters<typeof open>[0]; code: string; what: string; now: string; hot?: boolean }[] = [
+    { tab: 'outbound', code: 'SYK010', what: '引当（在庫を押さえて、ピッキングの指示を出す）', now: g.settings.allocPlan === 'office' ? `事務所が押す設定・引当待ち ${notRel} 件` : 'WMS が自動（「事務所が引当ボタンを押す」にすると自分で押せる）', hot: g.settings.allocPlan === 'office' && notRel > 0 },
+    { tab: 'putplan', code: 'NYK020', what: '入庫指示（届いた商品をどの棚に入れるか）', now: g.settings.putawayPlan === 'office' ? `事務所が指示する設定・入荷場に ${putWait} 山` : 'WMS が自動（「事務所が指示する」にすると自分で決められる）', hot: g.settings.putawayPlan === 'office' && putWait > 0 },
+    { tab: 'tasks', code: 'TOP010', what: '要対応（取込エラー・取消依頼・在庫差異・日付逆転・回収）', now: `${openItems(g).length} 件`, hot: openItems(g).length > 0 },
+    { tab: 'outbound', code: 'SYK010', what: '取消・分納（受注一覧の「操作」の列）', now: '注文ごと' },
+    { tab: 'stock', code: 'ZIK010', what: '棚卸指示（在庫照会で棚を選んで「このラックを数える」）', now: '棚ごと' },
+    { tab: 'clients', code: 'MST020', what: '引当ルール（荷主ごとに 先入れ先出し／期限の近い順）', now: '荷主ごと' },
+  ]
+  return (
+    <div className="rounded-lg bg-white p-3 ring-1 ring-slate-300">
+      <b className="text-sm">あなたが WMS で押せる操作</b>
+      <span className="ml-2 text-[11px] text-slate-500">押すと、その画面が開きます</span>
+      <div className="mt-2 grid grid-cols-2 gap-1 text-xs">
+        {ops.map((x) => (
+          <button key={x.code + x.what} onClick={() => open(x.tab)} className={`flex items-start gap-2 rounded border px-2 py-1 text-left hover:bg-sky-50 ${x.hot ? 'border-amber-400 bg-amber-50' : 'border-slate-200'}`}>
+            <span className="font-mono text-[10px] text-slate-400">{x.code}</span>
+            <span>
+              <b>{x.what}</b>
+              <span className="block text-[11px] text-slate-500">{x.now}</span>
+            </span>
+          </button>
+        ))}
+      </div>
     </div>
   )
 }
@@ -649,6 +684,13 @@ function Outbound({ g, client }: { g: GameState; client: string | null }) {
   const list = rows.map((x) => x.o)
   const cur = sel ? g.orders.find((o) => o.id === sel) : undefined
   const off = g.staff.every((w) => w.firedT !== null || w.state === 'off')
+  const byOffice = g.settings.allocPlan === 'office' && g.company.wms === 'active'
+  const notRel = byOffice ? g.orders.filter((o) => o.status === 'waiting' && !o.rel && (!client || o.customerId === client)) : []
+  const notRelToday = notRel.filter((o) => o.dueDay <= today)
+  const alloc = (ids: string[]) => {
+    const r = command({ type: 'allocate', orderIds: ids })
+    say(r.msg ?? (r.ok ? '引当しました' : 'できませんでした'))
+  }
   const chip = (k: Phase) => (
     <button key={k} onClick={() => setF(f === k ? 'all' : k)} title={PHASE[k].hint} className={`min-w-[74px] border px-1.5 py-1 text-center ${f === k ? 'border-[#1f3a5f] bg-[#1f3a5f] text-white' : `border-slate-300 ${count(k) ? PHASE[k].color : 'bg-white text-slate-400'}`}`}>
       <div className="num text-base font-black leading-none">{count(k).toLocaleString()}</div>
@@ -665,6 +707,31 @@ function Outbound({ g, client }: { g: GameState; client: string | null }) {
         <label>運送会社 <select value={car} onChange={(e) => setCar(e.target.value)} className="border border-slate-400"><option value="">すべて</option><option value="koguma">こぐま便</option><option value="hayate">ハヤテ運輸</option></select></label>
         <button onClick={() => { setNo(''); setDue(''); setCar(''); setF('all') }} className="border border-slate-400 bg-slate-100 px-2">条件クリア</button>
       </Cond>
+      {canEdit && (
+        <div className="flex flex-wrap items-center gap-2 border border-slate-400 bg-[#eef3fa] px-2 py-1.5 text-xs">
+          <b>引当の出し方</b>
+          {(['wms', 'office'] as const).map((m) => (
+            <label key={m} className="flex items-center gap-1">
+              <input type="radio" checked={(byOffice ? 'office' : 'wms') === m} onChange={() => run({ type: 'allocMode', mode: m }, m === 'office' ? '引当を事務所が押す設定にしました。引当するまで、誰も取りに行きません' : 'WMS が自動で引当する設定に戻しました')} />
+              {m === 'wms' ? 'WMS が自動で引当' : '事務所が引当ボタンを押す'}
+            </label>
+          ))}
+          {byOffice ? (
+            <>
+              <span className="mx-1 h-4 border-l border-slate-400" />
+              <button disabled={notRelToday.length === 0} onClick={() => alloc(notRelToday.map((o) => o.id))} className="border border-[#1f3a5f] bg-[#1f3a5f] px-2 py-0.5 font-bold text-white hover:bg-[#2a4a75] disabled:opacity-40">
+                締め今日まで {notRelToday.length} 件を引当
+              </button>
+              <button disabled={notRel.length === 0} onClick={() => alloc(notRel.map((o) => o.id))} className="border border-slate-500 bg-white px-2 py-0.5 hover:bg-sky-50 disabled:opacity-40">
+                引当待ち 全部 {notRel.length} 件を引当
+              </button>
+              <span className="text-slate-600">引当するまで誰も取りに行きません。集荷の 2 時間前になると、残りは事務員が代わりに引当します。</span>
+            </>
+          ) : (
+            <span className="text-slate-600">注文が来たら、手の空いた人に渡す時に WMS が自動で引当しています。「事務所が引当ボタンを押す」にすると、自分で引当できます。</span>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-stretch gap-1 text-xs">
         {FLOW.map((k, i) => (
           <span key={k} className="flex items-center gap-1">
@@ -698,6 +765,11 @@ function Outbound({ g, client }: { g: GameState; client: string | null }) {
           ...(canEdit
             ? [
                 <span className="flex gap-1" onClick={(e) => e.stopPropagation()}>
+                  {byOffice && o.status === 'waiting' && !o.rel && (
+                    <button className="rounded bg-[#1f3a5f] px-1.5 text-[10px] font-bold text-white hover:bg-[#2a4a75]" title="在庫を押さえ、ピッキングの指示を出す" onClick={() => alloc([o.id])}>
+                      引当
+                    </button>
+                  )}
                   {!o.stop && o.status !== 'shipped' && (
                     <button className="rounded bg-white px-1.5 text-[10px] ring-1 ring-slate-400 hover:bg-rose-50" title="出荷を取り消す（状態によって、取り消すだけ／梱包台で止める／箱を開けて棚に戻す）" onClick={() => run({ type: 'cancelOrder', orderId: o.id }, `${orderNo(o.id)} の取消を指示しました`)}>
                       取消

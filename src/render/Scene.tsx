@@ -91,7 +91,7 @@ function SceneRoot() {
       <SlotBoxes />
       <StagingBoxes />
       <Parcels />
-      <Baked k={`${game.tables.map((t) => `${t.id}@${t.pos.x},${t.pos.z}`).join()}|${game.company.office}|${game.company.wms}|${game.settings.putawayPlan}|${!!game.settings.officeAuto}`}>
+      <Baked k={`${game.tables.map((t) => `${t.id}@${t.pos.x},${t.pos.z}`).join()}|${game.company.office}|${game.company.wms}|${game.settings.putawayPlan}|${game.settings.allocPlan}|${!!game.settings.officeAuto}`}>
         {game.tables.map((t) => (
           <PackTable key={t.id} id={t.id} x={t.pos.x} z={t.pos.z} />
         ))}
@@ -971,7 +971,7 @@ function Office({ game }: { game: GameState }) {
         <boxGeometry args={[1.6, 0.9, 0.04]} />
         <meshStandardMaterial color="#f8fafc" />
       </mesh>
-      {game.company.wms === 'active' && (game.settings.putawayPlan === 'office' || !!game.settings.officeAuto) && <Clerk />}
+      {game.company.wms === 'active' && (game.settings.putawayPlan === 'office' || game.settings.allocPlan === 'office' || !!game.settings.officeAuto) && <Clerk />}
       {[-1, 1].map((dx) => (
         <group key={dx} position={[dx, 0, -0.3]}>
           <mesh position={[0, 0.74, 0]} castShadow receiveShadow>

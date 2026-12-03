@@ -10,6 +10,8 @@ import type { GameState, Step, Tx, Worker } from '../../sim/types'
 import { Barcode } from '../Barcode'
 import { deviceOf, scanWord } from '../../sim/trace'
 import { useEffect, useRef } from 'react'
+import { useGame } from '../../game/store'
+import { stepSim } from '../../game/clock'
 import { config } from '../../sim/config'
 import { dateOf, fmtC, minutesLeft, outMinutes, probeTemp, ruleOf, zoneName } from '../../sim/cold'
 
@@ -30,6 +32,49 @@ function stepOf(w: Worker): Step | null {
 function ahead(w: Worker, kinds: Step['kind'][]): Step | null {
   for (let i = Math.max(0, w.stepIndex); i < w.steps.length; i++) if (kinds.includes(w.steps[i].kind)) return w.steps[i]
   return null
+}
+
+/** ハンディのキー。止めている間は ENT（次の手順まで）と F1（この作業が終わるまで）が押せる */
+function Keys({ w }: { w: Worker }) {
+  const paused = useGame((s) => s.speed === 0)
+  const live = paused && w.state !== 'off'
+  const key = (k: string) => {
+    if (!live) return
+    if (k === 'ENT') stepSim({ worker: w.id, until: 'step' })
+    if (k === 'F1') stepSim({ worker: w.id, until: 'task' })
+  }
+  return (
+    <>
+      <div className="mt-2 grid grid-cols-4 gap-1">
+        {['F1', 'F2', 'F3', 'ENT', '1', '2', '3', 'CLR'].map((k) => {
+          const on = live && (k === 'ENT' || k === 'F1')
+          return (
+            <button
+              key={k}
+              disabled={!on}
+              onClick={() => key(k)}
+              title={k === 'ENT' ? 'この人の次の手順まで進める（読む・確定）' : k === 'F1' ? 'この人の今の作業が終わるまで進める' : undefined}
+              className={`rounded py-0.5 text-center text-[9px] ${on ? (k === 'ENT' ? 'bg-amber-400 font-bold text-slate-900 hover:bg-amber-300' : 'bg-sky-500 font-bold text-white hover:bg-sky-400') : 'bg-slate-700 text-slate-300'}`}
+            >
+              {k}
+            </button>
+          )
+        })}
+      </div>
+      <div className="mt-1 text-center text-[9px] text-slate-400">{live ? 'ENT：次の手順まで ／ F1：この作業の終わりまで' : '⏸ 止めると ENT・F1 で 1 手順ずつ動かせます'}</div>
+    </>
+  )
+}
+
+function PaperStep({ w }: { w: Worker }) {
+  const paused = useGame((s) => s.speed === 0)
+  if (!paused || w.state === 'off') return null
+  return (
+    <div className="mt-2 flex gap-1">
+      <button onClick={() => stepSim({ worker: w.id, until: 'step' })} className="rounded bg-amber-400 px-2 py-0.5 text-[11px] font-bold text-slate-900 hover:bg-amber-300">▶ 次の手順まで</button>
+      <button onClick={() => stepSim({ worker: w.id, until: 'task' })} className="rounded bg-white px-2 py-0.5 text-[11px] ring-1 ring-amber-300 hover:bg-amber-100">▶▶ この作業の終わりまで</button>
+    </div>
+  )
 }
 
 export function handyView(s: GameState, w: Worker): HandyView {
@@ -217,6 +262,7 @@ export function Handy({ s, w, last }: { s: GameState; w: Worker; last?: Tx }) {
           <div className="mt-1 text-slate-500">→ {v.prompt}</div>
         </div>
         <p className="mt-2 text-[11px] text-amber-700">紙では「読んで確かめる」がないので、取り間違い・書き忘れに気づけません。</p>
+        <PaperStep w={w} />
       </div>
     )
   }
@@ -255,13 +301,7 @@ export function Handy({ s, w, last }: { s: GameState; w: Worker; last?: Tx }) {
           {fmtTime(last.t)} {last.text.slice(0, 90)}
         </div>
       )}
-      <div className="mt-2 grid grid-cols-4 gap-1">
-        {['F1', 'F2', 'F3', 'ENT', '1', '2', '3', 'CLR'].map((k) => (
-          <div key={k} className="rounded bg-slate-700 py-0.5 text-center text-[9px] text-slate-300">
-            {k}
-          </div>
-        ))}
-      </div>
+      <Keys w={w} />
     </div>
   )
 }

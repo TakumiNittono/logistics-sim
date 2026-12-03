@@ -136,7 +136,7 @@ if (typeof window !== 'undefined') {
  *  { order }・{ unit }：その注文・その入荷の山の工程が変わるまで（最大 2 日、入荷は 7 日。事務所の仕事が来たらそこで止まる）
  * 出た記録を光らせ、その記録をした作業員を選んで、ハンディの画面を右に出す。
  */
-export function stepSim(mode: 'tx' | number | { order: string } | { unit: Unit }): number | null {
+export function stepSim(mode: 'tx' | number | { order: string } | { unit: Unit } | { worker: string; until: 'step' | 'task' }): number | null {
   const st = useGame.getState()
   const g = st.game
   if (!g || g.phase !== 'running') return null
@@ -150,6 +150,18 @@ export function stepSim(mode: 'tx' | number | { order: string } | { unit: Unit }
       if (t > limit) break
       advanceTo(g, t, 1)
       if (lastId() !== before) break
+    }
+  } else if (typeof mode === 'object' && 'worker' in mode) {
+    // ハンディの ENT：この人の次の手順まで（F1：今の作業が終わるまで）進めて止める
+    const w = g.staff.find((x) => x.id === mode.worker)
+    if (!w) return null
+    const key = () => (mode.until === 'task' ? `${w.taskId}|${w.state}` : `${w.taskId}|${w.stepIndex}|${w.state}`)
+    const from = key()
+    const limit = g.time + 86400
+    while (g.phase === 'running' && key() === from) {
+      const t = nextEventT(g)
+      if (t > limit) break
+      advanceTo(g, t, 1)
     }
   } else if (typeof mode === 'object') {
     const at = () => {
@@ -170,11 +182,12 @@ export function stepSim(mode: 'tx' | number | { order: string } | { unit: Unit }
   frame.invalidate?.()
   const after = lastId()
   const tx = after !== before ? g.txlog?.[g.txlog.length - 1] : undefined
-  const w = tx ? g.staff.find((x) => x.name === tx.who && x.firedT === null) : undefined
+  const own = typeof mode === 'object' && 'worker' in mode ? mode.worker : null
+  const w = own ? g.staff.find((x) => x.id === own) : tx ? g.staff.find((x) => x.name === tx.who && x.firedT === null) : undefined
   useGame.setState((s) => ({
     version: s.version + 1,
     slow: s.slow + 1,
-    focusTx: tx ? tx.id : s.focusTx,
+    focusTx: tx && (!own || tx.who === w?.name) ? tx.id : s.focusTx,
     selection: w ? { kind: 'worker', id: w.id } : s.selection,
   }))
   return tx ? tx.id : null

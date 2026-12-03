@@ -249,6 +249,8 @@ export type Order = {
   wrongData?: boolean
   /** 番地なしのまま出した（宛先不明で戻ってくる） */
   badAddress?: boolean
+  /** 事務所が引当ボタンで引当した（引当を事務所が押す設定の時だけ使う。ADR-0063） */
+  rel?: boolean
   /** お客さんが受け取らない（取消に間に合わなかった） */
   refused?: boolean
 }
@@ -655,6 +657,8 @@ export type Settings = {
   batchSize?: number
   /** 棚入れ先の決め方：WMS が自動で決める（既定）／事務所が指示する（ADR-0059） */
   putawayPlan?: 'wms' | 'office'
+  /** 引当の出し方：WMS が自動で（既定）／事務所が引当ボタンを押す（ADR-0063） */
+  allocPlan?: 'wms' | 'office'
 }
 
 export type Command =
@@ -698,6 +702,8 @@ export type Command =
   | { type: 'buildCold'; spotId?: string }
   | { type: 'planPutaway'; inboundId: string; skuId: string; slotIds: string[] }
   | { type: 'putawayMode'; mode: 'wms' | 'office' }
+  | { type: 'allocMode'; mode: 'wms' | 'office' }
+  | { type: 'allocate'; orderIds: string[] }
   | { type: 'allocRule'; customerId: string; rule: 'fifo' | 'fefo' }
 
 export type GameState = {
