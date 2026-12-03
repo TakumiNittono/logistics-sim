@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { config } from "../sim/config";
 import { deserialize } from "../sim/save";
 import {
+  companySaves,
+  loadCompany,
   loadFrom,
   savedSlots,
   syncCloudList,
@@ -28,6 +30,7 @@ export function Title() {
   }, [me?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const slots = savedSlots(); // 新しい順。いちばん上が最後に保存したもの
   const older = me ? savedSlots({ local: true }) : []; // ログイン前にこの端末だけに保存した分（引っ越し用）
+  const mine = me ? companySaves(me) : [];
   const open = async (sl: SlotInfo, local = false) => {
     setBusy(true);
     try {
@@ -73,6 +76,34 @@ export function Title() {
                 続きから：{sl.label}（{sl.summary}・{sl.savedAt}）
               </Btn>
             ))}
+            {mine.length > 0 && (
+              <details className="rounded-xl bg-slate-50 px-3 py-2 text-sm ring-1 ring-slate-200">
+                <summary className="cursor-pointer text-slate-600">
+                  このパソコンの控え（会社ごとに別々・{mine.length}件）
+                </summary>
+                <div className="mt-2 flex flex-col gap-2">
+                  {mine.map((x) => (
+                    <Btn
+                      key={x.own + x.key}
+                      small
+                      kind="ghost"
+                      disabled={busy}
+                      onClick={async () => {
+                        try {
+                          const g = await loadCompany(x);
+                          if (g) loadGame(g);
+                          else say("保存が見つかりませんでした", false);
+                        } catch (e) {
+                          say((e as Error).message, false);
+                        }
+                      }}
+                    >
+                      {x.summary}・{x.label}（{x.savedAt}）
+                    </Btn>
+                  ))}
+                </div>
+              </details>
+            )}
             {older.length > 0 && (
               <details className="rounded-xl bg-slate-50 px-3 py-2 text-sm ring-1 ring-slate-200">
                 <summary className="cursor-pointer text-slate-600">

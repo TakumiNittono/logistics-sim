@@ -90,7 +90,7 @@ export const TECHS: TechDef[] = [
   },
   {
     id: 'humanoid', name: '人型ロボット「ロボ太」', era: 6, icon: '🦾', price: 3_000_000, monthly: 50_000, life: 60,
-    replaces: '人を 1 人増やすのと同じ（正社員の時間に働く・給料なし・やる気は下がらない）',
+    replaces: '人を 1 人増やすのと同じ（正社員の時間に働く・給料なし・不満も言わない）',
     problem: '最初は不器用（能力 70%）。たまに独特なことを言い出す',
     desc: '何でも少しずつできる汎用ロボット。慣れれば速くなる。',
     needs: (s) => (s.tech?.humanoid ? 'もう 1 台います' : null),

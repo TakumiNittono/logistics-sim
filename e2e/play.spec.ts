@@ -110,7 +110,7 @@ test('会社を設立して、最初の入金まで遊べる', async ({ page }) 
   const before = (await game(page)).time
   await page.getByRole('button', { name: 'タイトルへ戻る' }).click()
   await page.getByRole('button', { name: /続きから：保存1/ }).click()
-  await expect.poll(async () => (await game(page))?.time).toBe(before) // 読み込みは非同期
+  await expect.poll(async () => (await game(page))?.time, { timeout: 30_000 }).toBe(before) // 読み込みは非同期（重い時は 5 秒を超える）
 
   // 上のバーの「保存」ボタン（クイック保存）でも保存でき、タイトルに出る
   await page.getByRole('button', { name: /💾 保存/ }).click()

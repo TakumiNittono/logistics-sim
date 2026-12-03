@@ -69,21 +69,19 @@ async function unpack(b64: string): Promise<string> {
   return new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).text()
 }
 
-export async function cloudSave(slot: string, text: string, summary: string): Promise<void> {
-  const l = need()
+/** l：その会社を開いた時のログイン（別のタブで ID を変えても、保存先は変わらない） */
+export async function cloudSave(l: Login, slot: string, text: string, summary: string): Promise<void> {
   const data = await pack(text)
   if (data.length > 2_000_000) throw new Error('セーブが大きすぎてクラウドに入りません（この端末には保存しました）')
   await rpc('lsim_save', { p_id: l.id, p_pw: l.pw, p_slot: slot, p_data: data, p_summary: summary })
 }
 
-export async function cloudLoad(slot: string): Promise<string | null> {
-  const l = need()
+export async function cloudLoad(slot: string, l: Login = need()): Promise<string | null> {
   const d = await rpc<string | null>('lsim_load', { p_id: l.id, p_pw: l.pw, p_slot: slot })
   return d ? unpack(d) : null
 }
 
 export type CloudSlot = { slot: string; summary: string; saved_at: string; size: number }
-export async function cloudList(): Promise<CloudSlot[]> {
-  const l = need()
+export async function cloudList(l: Login = need()): Promise<CloudSlot[]> {
   return rpc<CloudSlot[]>('lsim_list', { p_id: l.id, p_pw: l.pw })
 }

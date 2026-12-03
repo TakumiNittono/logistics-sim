@@ -11,9 +11,8 @@ import { deserialize } from '../sim/save'
 import type { BoolSetting, Customer } from '../sim/types'
 import { searchSeconds } from '../sim/work'
 import { skuCountInWarehouse, totalSlots, usedSlots } from '../sim/warehouse'
-import { currentLogin } from '../game/cloud'
 import { Voices } from './Voices'
-import { SLOTS, downloadSave, loadFrom, saveTo, slotInfo, useGame } from '../game/store'
+import { SLOTS, downloadSave, loadFrom, prefix, saveAsking, slotInfo, useGame, loginOfGame } from '../game/store'
 import { Btn, Section, Stat, Term, pct, yen } from './common'
 import { CompareTable } from './Hud'
 import { FinancePanel } from './Finance'
@@ -553,21 +552,36 @@ function SystemPanel() {
       )}
       {tab === 'save' && (
         <div className="flex flex-col gap-2">
-          <p className="text-xs text-slate-500">{currentLogin() ? `ID ${currentLogin()!.id}：クラウドに保存します。どのパソコンからでも、ID と パスワードで続きができます（自動保存は 2 分に 1 回クラウドへ。このパソコンにも予備を残します）` : 'ログインしていません：このパソコンだけに保存します（タイトル画面でログインできます）'}</p>
-          {[...SLOTS.filter((x) => x.key.startsWith('slot')), ...SLOTS.filter((x) => !x.key.startsWith('slot'))].map((x) => slotInfo(x.key, x.label)).map((sl) => (
+          <p className="text-xs text-slate-500">{loginOfGame() ? `ID ${loginOfGame()!.id}：クラウドに保存します。どのパソコンからでも、ID と パスワードで続きができます（自動保存は 2 分に 1 回クラウドへ。このパソコンにも予備を残します）` : 'ログインしていません：このパソコンだけに保存します（タイトル画面でログインできます）'}</p>
+          {[...SLOTS.filter((x) => x.key.startsWith('slot')), ...SLOTS.filter((x) => !x.key.startsWith('slot'))].map((x) => slotInfo(x.key, x.label, prefix(loginOfGame()))).map((sl) => (
             <div key={sl.key} className="flex items-center justify-between rounded-xl bg-white px-4 py-2 ring-1 ring-slate-200">
               <div>
                 <b className="text-sm">{sl.label}</b>
                 <span className="ml-3 text-xs text-slate-500">{sl.savedAt ? `${sl.summary}・${sl.savedAt}` : '空き'}</span>
               </div>
               <div className="flex gap-2">
+                {sl.key === 'auto' && loginOfGame() && (
+                  <Btn
+                    small
+                    kind="ghost"
+                    onClick={async () => {
+                      try {
+                        if (await saveAsking('auto', 'クラウドの自動保存', g)) say('この会社を、クラウドに自動保存します')
+                      } catch (e) {
+                        say((e as Error).message, false)
+                      }
+                      useGame.getState().bump()
+                    }}
+                  >
+                    この会社を自動保存にする
+                  </Btn>
+                )}
                 {!sl.key.startsWith('auto') && (
                   <Btn
                     small
                     onClick={async () => {
                       try {
-                        await saveTo(sl.key, g)
-                        say(`${sl.label}に保存しました`)
+                        if (await saveAsking(sl.key, sl.label, g)) say(`${sl.label}に保存しました`)
                       } catch (e) {
                         say((e as Error).message, false)
                       }
@@ -583,7 +597,7 @@ function SystemPanel() {
                   disabled={!sl.savedAt}
                   onClick={async () => {
                     try {
-                      const x = await loadFrom(sl.key)
+                      const x = await loadFrom(sl.key, { login: loginOfGame() })
                       if (x) {
                         loadGame(x)
                         say(`${sl.label}を読み込みました（一時停止中）`)

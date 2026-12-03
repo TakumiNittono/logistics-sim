@@ -3,7 +3,7 @@ import { create } from 'zustand'
 import { dispatch as simDispatch, createGame, type Result } from '../sim/engine'
 import type { Command, GameState } from '../sim/types'
 import { deserialize, serialize } from '../sim/save'
-import { cloudList, cloudLoad, cloudSave, currentLogin } from './cloud'
+import { cloudList, cloudLoad, cloudSave, currentLogin, type Login } from './cloud'
 
 export type Panel = 'sales' | 'build' | 'staff' | 'finance' | 'system' | 'wms' | 'tech' | null
 export type Selection = { kind: 'rack' | 'worker' | 'truck' | 'table' | 'office' | 'dock' | 'outbound' | 'customer'; id: string } | null
@@ -119,7 +119,30 @@ const KEY = 'logistics-sim:'
  * 保存の置き場所の名前。ログイン中は ID ごとに分ける（1 と 2 の保存が混ざらない）。
  * ログインしていない時は、前と同じ名前（それまでの保存がそのまま読める）。
  */
-function prefix(login = currentLogin()): string {
+/**
+ * いま遊んでいる会社の保存先。会社を開いた（作った）時のログインに固定する。
+ * ログインの記録は全部のタブで共有なので、保存の瞬間に読むと、別のタブで ID を変えた時に
+ * ほかの ID の会社を上書きしてしまう（2026-12-02 に実際に起きた。ADR-0048）
+ */
+let gameLogin: Login | null = null
+export const loginOfGame = (): Login | null => gameLogin
+/** 読み込んだ会社が、どの ID から来たか */
+const origin = new WeakMap<GameState, Login>()
+useGame.subscribe((st, prev) => {
+  if (st.game === prev.game) return
+  if (!st.game) gameLogin = null
+  else gameLogin = origin.get(st.game) ?? (prev.game ? gameLogin : currentLogin())
+})
+
+// 会社ごとに分ける（ADR-0049）。会社の番号は、作った時に決まる seed。会社名が同じでも区別できる
+const companyId = (s: Pick<GameState, 'seed'>): string => s.seed.toString(36)
+const ID_TAG = / #(-?[0-9a-z]+)$/
+const dayOf = (summary: string): number => Number(/(\d+)日目/.exec(summary)?.[1] ?? 0)
+
+/** 保存先に、別の会社か、もっと進んだ日のデータが入っている。勝手に上書きしない */
+export class SaveConflict extends Error {}
+
+export function prefix(login = currentLogin()): string {
   return login ? `${KEY}u${login.id}:` : KEY
 }
 
@@ -166,6 +189,11 @@ async function idb<T>(mode: IDBTransactionMode, f: (st: IDBObjectStore) => IDBRe
   })
 }
 
+function readMeta(pre: string, slot: string): { savedAt: string; summary: string; at?: number } | null {
+  const m = localStorage.getItem(pre + slot + ':meta')
+  return m ? JSON.parse(m) : null
+}
+
 function writeMeta(pre: string, slot: string, at: number, summary: string): void {
   localStorage.setItem(pre + slot + ':meta', JSON.stringify({ savedAt: new Date(at).toLocaleString('ja-JP'), at, summary }))
 }
@@ -180,41 +208,116 @@ let lastCloudAuto = 0
  */
 let persistAsked = false
 
-export async function saveTo(slot: string, s: GameState, opts: { force?: boolean } = {}): Promise<void> {
+export async function saveTo(slot: string, s: GameState, opts: { force?: boolean; replace?: boolean; byHand?: boolean } = {}): Promise<void> {
   const text = serialize(s) // この瞬間の状態を文字にしてから書く（書いている間に進んでも混ざらない）
-  const login = currentLogin()
+  const login = gameLogin
   const pre = prefix(login)
-  const summary = `${s.company.name}・${Math.floor(s.time / 86400) + 1}日目`
+  const id = companyId(s)
+  const day = Math.floor(s.time / 86400) + 1
+  const summary = `${s.company.name}・${day}日目 #${id}`
   if (!persistAsked) {
     // ブラウザに「容量が足りなくなっても、この保存は勝手に消さないで」と頼む（データを消さない。docs/06 §5）
     persistAsked = true
     void navigator.storage?.persist?.().catch(() => undefined)
   }
+  // 1. まず、この端末の「この会社だけの場所」に書く。ほかの会社とは絶対に重ならない
+  const own = `${pre}c${id}:`
   try {
-    if (slot === 'auto') {
-      // 自動保存は 2 世代：上書きする前に、1 つ前を予備に残す（壊れても 1 日前に戻れる）
-      const prev = await idb<string | undefined>('readonly', (st) => st.get(pre + 'auto'))
+    const old = slotInfo('auto', '', own)
+    // 予備は 30 分以上あける（100 倍速だと、毎日ずらすと 2 つとも数秒前になる）。日付が戻る時は必ず残す
+    if (old.at && (Date.now() - slotInfo('auto-prev', '', own).at > 30 * 60_000 || dayOf(old.summary ?? '') > day)) {
+      const prev = await idb<string | undefined>('readonly', (st) => st.get(own + 'auto'))
       if (prev) {
-        await idb('readwrite', (st) => st.put(prev, pre + 'auto-prev'))
-        const meta = localStorage.getItem(pre + 'auto:meta')
-        if (meta) localStorage.setItem(pre + 'auto-prev:meta', meta)
+        await idb('readwrite', (st) => st.put(prev, own + 'auto-prev'))
+        localStorage.setItem(own + 'auto-prev:meta', localStorage.getItem(own + 'auto:meta')!)
       }
     }
-    await idb('readwrite', (st) => st.put(text, pre + slot))
+    await idb('readwrite', (st) => st.put(text, own + 'auto'))
   } catch (e) {
     throw new Error(`保存できませんでした（${(e as Error)?.name ?? '不明'}）。「ファイルに書き出す」なら保存できます`)
   }
-  if (!login) localStorage.removeItem(KEY + slot) // 古い形の保存（localStorage の本体）は消して場所を空ける
-  writeMeta(pre, slot, Date.now(), summary)
-  if (!login) return
+  writeMeta(own, 'auto', Date.now(), summary)
+  const auto = slot === 'auto' && !opts.byHand // 手で「自動保存にする」を押した時は、間引かず・黙ってやめず、確認を出す
+  if (auto && !login) return
   // 窓から離れた時（force）も、20 秒以内に送ったばかりなら送らない（何度も切り替えた時に送りすぎない）
-  if (slot === 'auto' && Date.now() - lastCloudAuto < (opts.force ? 20_000 : CLOUD_AUTO_MS)) return
+  if (auto && Date.now() - lastCloudAuto < (opts.force ? 20_000 : CLOUD_AUTO_MS)) return
   if (slot === 'auto') lastCloudAuto = Date.now()
+  // 2. 保存先の今の中身を確かめてから書く
   try {
-    await cloudSave(slot, text, summary)
+    if (!opts.replace) await checkSlot(login, pre, slot, id, day)
+    if (login) await cloudSave(login, slot, text, summary)
   } catch (e) {
+    if (e instanceof SaveConflict) {
+      if (!auto) throw e
+      const key = `${pre}${id}`
+      if (warned !== key) useGame.getState().say(`クラウドの自動保存は上書きしません：${e.message}。この会社は端末に自動保存しています。「システム → 保存・読み込み」で保存先を選べます`, false)
+      warned = key
+      return
+    }
     throw new Error(`クラウドに保存できませんでした：${(e as Error).message}（この端末には保存しました）`)
   }
+  // ネットにつながらない時に読む分。自動保存もここまで来たら（上書きしてよいと確かめたら）同じ中身にそろえる
+  const wrote = await idb('readwrite', (st) => st.put(text, pre + slot)).then(
+    () => true,
+    () => false,
+  )
+  if (!login) {
+    if (!wrote) throw new Error('保存できませんでした。「ファイルに書き出す」なら保存できます')
+    localStorage.removeItem(KEY + slot) // 古い形の保存（localStorage の本体）は消して場所を空ける
+  }
+  writeMeta(pre, slot, Date.now(), summary)
+}
+
+let warned = ''
+
+/** 保存先が、別の会社か、もっと進んだ日のデータなら SaveConflict を投げる */
+async function checkSlot(login: Login | null, pre: string, slot: string, id: string, day: number): Promise<void> {
+  const row = login ? (await cloudList(login)).find((x) => x.slot === slot) : undefined
+  const raw = login ? row?.summary : readMeta(pre, slot)?.summary
+  if (raw === undefined) return
+  let there = ID_TAG.exec(raw)?.[1]
+  if (!there) {
+    // 前の版の保存には会社の番号がない → 中身を読んで確かめる
+    const body = login ? await cloudLoad(slot, login) : await loadLocal(pre, slot)
+    if (body) there = companyId(JSON.parse(body) as GameState)
+  }
+  const name = raw.replace(ID_TAG, '')
+  if (there && there !== id) throw new SaveConflict(`別の会社（${name}）が入っています`)
+  if (dayOf(raw) > day) throw new SaveConflict(`もっと進んだデータ（${name}）が入っています`)
+}
+
+/** 手で保存する。別の会社などが入っていたら、上書きしてよいか聞く。保存したら true */
+export async function saveAsking(slot: string, label: string, s: GameState): Promise<boolean> {
+  try {
+    await saveTo(slot, s, { byHand: true })
+  } catch (e) {
+    if (!(e instanceof SaveConflict)) throw e
+    if (!window.confirm(`「${label}」には、${e.message}。\n上書きすると、その保存は消えます。上書きしますか？`)) return false
+    await saveTo(slot, s, { byHand: true, replace: true })
+  }
+  return true
+}
+
+/** この端末にある、会社ごとの自動保存（新しい順） */
+export function companySaves(login = currentLogin()): (SlotInfo & { own: string })[] {
+  const pre = prefix(login)
+  const out: (SlotInfo & { own: string })[] = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)!
+    const m = k.startsWith(pre) ? /^(c-?[0-9a-z]+:)(auto|auto-prev):meta$/.exec(k.slice(pre.length)) : null
+    if (m) out.push({ ...slotInfo(m[2], m[2] === 'auto' ? '端末の自動保存' : '端末の自動保存（予備）', pre + m[1]), own: pre + m[1] })
+  }
+  return out.sort((a, b) => b.at - a.at)
+}
+
+export async function loadCompany(x: { own: string; key: string }, login = currentLogin()): Promise<GameState | null> {
+  const t = await loadLocal(x.own, x.key)
+  return t ? opened(deserialize(t), login) : null
+}
+
+function opened(g: GameState, login: Login | null): GameState {
+  if (login) origin.set(g, login)
+  return g
 }
 
 async function loadLocal(pre: string, slot: string): Promise<string | undefined> {
@@ -229,27 +332,26 @@ async function loadLocal(pre: string, slot: string): Promise<string | undefined>
 }
 
 /** 読み込む。ログイン中はクラウドから。つながらない時は、この端末に残っている分を読む */
-export async function loadFrom(slot: string, opts: { local?: boolean } = {}): Promise<GameState | null> {
-  const login = opts.local ? null : currentLogin()
+export async function loadFrom(slot: string, opts: { local?: boolean; login?: Login | null } = {}): Promise<GameState | null> {
+  const login = opts.local ? null : (opts.login ?? currentLogin())
   if (login) {
     try {
-      const t = await cloudLoad(slot)
-      if (t) return deserialize(t)
+      const t = await cloudLoad(slot, login)
+      if (t) return opened(deserialize(t), login)
     } catch (e) {
       const t = await loadLocal(prefix(login), slot)
       if (!t) throw e
       useGame.getState().say(`クラウドから読めなかったので、この端末の保存を読みました（${(e as Error).message}）`, false)
-      return deserialize(t)
+      return opened(deserialize(t), login)
     }
   }
   const t = await loadLocal(prefix(login), slot)
-  return t ? deserialize(t) : null
+  return t ? (login ? opened(deserialize(t), login) : deserialize(t)) : null
 }
 
 export function slotInfo(slot: string, label: string, pre = prefix()): SlotInfo {
-  const m = localStorage.getItem(pre + slot + ':meta')
-  const meta = m ? (JSON.parse(m) as { savedAt: string; summary: string; at?: number }) : null
-  return { key: slot, label, savedAt: meta?.savedAt ?? null, summary: meta?.summary ?? null, at: meta?.at ?? 0 }
+  const meta = readMeta(pre, slot)
+  return { key: slot, label, savedAt: meta?.savedAt ?? null, summary: meta?.summary.replace(ID_TAG, '') ?? null, at: meta?.at ?? 0 }
 }
 
 /** 保存のある枠を、新しい順に。local：ログイン前にこの端末だけに保存したもの */
@@ -264,7 +366,7 @@ export function savedSlots(opts: { local?: boolean } = {}): SlotInfo[] {
 export async function syncCloudList(): Promise<void> {
   const login = currentLogin()
   if (!login) return
-  const list = await cloudList()
+  const list = await cloudList(login)
   const pre = prefix(login)
   for (const c of list) writeMeta(pre, c.slot, new Date(c.saved_at).getTime(), c.summary)
   useGame.getState().bump()
@@ -276,8 +378,7 @@ export async function quickSave(): Promise<void> {
   const g = st.game
   if (!g || g.phase === 'setup') return
   try {
-    await saveTo('quick', g)
-    st.say(`保存しました（${Math.floor(g.time / 86400) + 1}日目）`)
+    if (await saveAsking('quick', 'クイック保存', g)) st.say(`保存しました（${Math.floor(g.time / 86400) + 1}日目）`)
   } catch (e) {
     st.say((e as Error).message, false)
   }
