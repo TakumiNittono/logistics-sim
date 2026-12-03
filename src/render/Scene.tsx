@@ -11,6 +11,7 @@ import type { GameState, Rack as RackT, Worker } from '../sim/types'
 import { BAY, BAYS, DEPTH, LEVEL_Y, parcelCell, pointOnPath, stagingCell } from '../sim/warehouse'
 import { useGame } from '../game/store'
 import { frame } from '../game/clock'
+import { Baked } from './Baked'
 import { tagStore } from '../ui/SceneTags'
 import { PALETTE as P, labelTexture, mix, truckPose } from './util'
 
@@ -38,6 +39,19 @@ export function GameCanvas() {
  */
 function Invalidator() {
   const invalidate = useThree((s) => s.invalidate)
+  const gl = useThree((s) => s.gl)
+  // 影は毎回ではなく、1 秒に 8 回ほど描き直す（影の描き直しは、画面をもう 1 枚描くのと同じ重さ）
+  const lastShadow = useRef(0)
+  useEffect(() => {
+    gl.shadowMap.autoUpdate = false
+    gl.shadowMap.needsUpdate = true
+  }, [gl])
+  useFrame(() => {
+    const now = performance.now()
+    if (now - lastShadow.current < 120) return
+    lastShadow.current = now
+    gl.shadowMap.needsUpdate = true
+  })
   useEffect(() => {
     frame.invalidate = invalidate
     invalidate()
@@ -63,22 +77,24 @@ function SceneRoot() {
   const width = game.layout.width
   return (
     <>
-      <CameraRig width={width} />
+      <CameraRig width={width} back={game.layout.back ?? 0} />
       <Lights />
-      <Diorama width={width} back={game.layout.back ?? 0} />
-      <Building game={game} />
+      <Baked k={`${width}|${game.layout.back ?? 0}`}>
+        <Diorama width={width} back={game.layout.back ?? 0} />
+        <Building game={game} />
+      </Baked>
       <Zones game={game} />
       <RackFrames racks={game.racks} />
-      {game.racks.map((r) => (
-        <RackLabel key={r.id} rack={r} />
-      ))}
+      <RackLabels racks={game.racks} />
       <SlotBoxes />
       <StagingBoxes />
       <Parcels />
-      {game.tables.map((t) => (
-        <PackTable key={t.id} id={t.id} x={t.pos.x} z={t.pos.z} />
-      ))}
-      {game.company.office && <Office game={game} />}
+      <Baked k={`${game.tables.map((t) => `${t.id}@${t.pos.x},${t.pos.z}`).join()}|${game.company.office}`}>
+        {game.tables.map((t) => (
+          <PackTable key={t.id} id={t.id} x={t.pos.x} z={t.pos.z} />
+        ))}
+        {game.company.office && <Office game={game} />}
+      </Baked>
       <Workers />
       <Trucks />
       <Placement />
@@ -88,18 +104,22 @@ function SceneRoot() {
   )
 }
 
-function CameraRig({ width }: { width: number }) {
+function CameraRig({ width, back }: { width: number; back: number }) {
   const ref = useRef<React.ComponentRef<typeof MapControls>>(null)
   const { camera } = useThree()
   useEffect(() => {
     const cx = width / 2
     const c = ref.current
     if (!c) return
-    c.target.set(cx, 0, 8)
-    camera.position.set(cx + 34, 36, 8 + 38)
-    camera.lookAt(cx, 0, 8)
+    // 奥に広い倉庫は、真ん中を見て、全体が入るくらい引く
+    const cz = 8 + back / 2
+    c.target.set(cx, 0, cz)
+    camera.position.set(cx + 34, 36, cz + 38)
+    camera.zoom = Math.max(11, Math.min(26, 1250 / (width + 13 - back)))
+    camera.updateProjectionMatrix()
+    camera.lookAt(cx, 0, cz)
     c.update()
-  }, [width, camera])
+  }, [width, back, camera])
   return (
     <MapControls
       ref={ref}
@@ -122,19 +142,21 @@ function Lights() {
   const lamp = useRef<THREE.PointLight>(null)
   const target = useRef<THREE.Object3D>(null)
   const width = useGame((s) => s.game!.layout.width)
+  const back = useGame((s) => s.game!.layout.back ?? 0)
   useEffect(() => {
     const l = sun.current
     if (!l || !target.current) return
     l.target = target.current
     const cam = l.shadow.camera
-    cam.left = -48
-    cam.right = 48
-    cam.top = 48
-    cam.bottom = -48
+    const half = Math.max(48, (DEPTH - back) / 2 + 30)
+    cam.left = -half
+    cam.right = half
+    cam.top = half
+    cam.bottom = -half
     cam.near = 1
-    cam.far = 160
+    cam.far = 220
     cam.updateProjectionMatrix()
-  }, [width])
+  }, [width, back])
   useFrame(() => {
     const g = useGame.getState().game
     if (!g || !sun.current || !hemi.current) return
@@ -144,7 +166,7 @@ function Lights() {
     const warm = Math.max(0, 1 - Math.abs(h - 6.5) / 1.5) + Math.max(0, 1 - Math.abs(h - 17.5) / 1.5)
     const angle = ((h - 6) / 12) * Math.PI
     // 太陽は東（左）から西（右）へ。高さは控えめにして、影が斜めに伸びるように
-    sun.current.position.set(width / 2 - Math.cos(angle) * 28, 14 + Math.max(0.1, Math.sin(angle)) * 16, -10)
+    sun.current.position.set(width / 2 - Math.cos(angle) * 28, 14 + Math.max(0.1, Math.sin(angle)) * 16, -10 + back / 2)
     sun.current.intensity = 0.25 + 2.1 * day
     sun.current.color.set(mix('#fff6e8', '#ffb37a', Math.min(1, warm)))
     hemi.current.intensity = 0.55 + 0.85 * day
@@ -163,7 +185,7 @@ function Lights() {
         shadow-bias={-0.0003}
         shadow-normalBias={0.04}
       />
-      <object3D ref={target} position={[width / 2, 0, 8]} />
+      <object3D ref={target} position={[width / 2, 0, 8 + back / 2]} />
       <pointLight ref={lamp} position={[width / 2, 5, 7]} distance={40} decay={1.6} color="#ffe2b0" intensity={0} />
     </>
   )
@@ -580,13 +602,58 @@ function RackFrames({ racks }: { racks: RackT[] }) {
   )
 }
 
-/** ラックの番号札 */
-function RackLabel({ rack }: { rack: RackT }) {
-  const label = useMemo(() => labelTexture(rack.code, '#ffffff', '#3d6fb6', 80), [rack.code])
+/** ラックの番号札。全部の札を 1 枚の絵にまとめて、1 回で描く */
+function RackLabels({ racks }: { racks: RackT[] }) {
+  const key = racks.map((r) => `${r.code}@${r.pos.x},${r.pos.z}`).join()
+  const made = useMemo(() => {
+    const cols = 16
+    const rows = Math.max(1, Math.ceil(racks.length / cols))
+    const cv = document.createElement('canvas')
+    cv.width = cols * 96
+    cv.height = rows * 60
+    const c = cv.getContext('2d')!
+    c.fillStyle = '#3d6fb6'
+    c.fillRect(0, 0, cv.width, cv.height)
+    c.fillStyle = '#ffffff'
+    c.font = 'bold 42px sans-serif'
+    c.textAlign = 'center'
+    c.textBaseline = 'middle'
+    const pos: number[] = []
+    const uv: number[] = []
+    racks.forEach((r, i) => {
+      const cx = i % cols
+      const cy = Math.floor(i / cols)
+      c.fillText(r.code, cx * 96 + 48, cy * 60 + 32)
+      const x = r.pos.x + RACK_DEPTH / 2 + 0.01
+      const y = RACK_H + 0.25
+      const z = r.pos.z + RACK_LEN / 2 - 0.4
+      const [u0, u1, v0, v1] = [cx / cols, (cx + 1) / cols, 1 - (cy + 1) / rows, 1 - cy / rows]
+      // 右（+x）を向いた四角：左は手前（+z）
+      const q: [number, number, number, number][] = [[z + 0.3, y - 0.19, u0, v0], [z - 0.3, y - 0.19, u1, v0], [z - 0.3, y + 0.19, u1, v1], [z + 0.3, y - 0.19, u0, v0], [z - 0.3, y + 0.19, u1, v1], [z + 0.3, y + 0.19, u0, v1]]
+      for (const [pz, py, u, v] of q) {
+        pos.push(x, py, pz)
+        uv.push(u, v)
+      }
+    })
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+    const tex = new THREE.CanvasTexture(cv)
+    tex.colorSpace = THREE.SRGBColorSpace
+    tex.anisotropy = 4
+    return { geo, tex }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key])
+  useEffect(
+    () => () => {
+      made.geo.dispose()
+      made.tex.dispose()
+    },
+    [made],
+  )
   return (
-    <mesh position={[rack.pos.x + RACK_DEPTH / 2 + 0.01, RACK_H + 0.25, rack.pos.z + RACK_LEN / 2 - 0.4]} rotation-y={Math.PI / 2}>
-      <planeGeometry args={[0.6, 0.38]} />
-      <meshBasicMaterial map={label} />
+    <mesh geometry={made.geo}>
+      <meshBasicMaterial map={made.tex} />
     </mesh>
   )
 }
@@ -594,6 +661,7 @@ function RackLabel({ rack }: { rack: RackT }) {
 const boxGeo = new THREE.BoxGeometry(1, 1, 1)
 const dummy = new THREE.Object3D()
 const tmpColor = new THREE.Color()
+const boxColor = new Map<string, THREE.Color>()
 
 /** 区画の箱（インスタンス描画。数に応じて 0〜3 箱） */
 function SlotBoxes() {
@@ -603,7 +671,7 @@ function SlotBoxes() {
   const acc = useRef(0)
   useFrame((_, dt) => {
     acc.current += dt
-    if (acc.current < 0.2 || !ref.current) return
+    if (acc.current < 0.4 || !ref.current) return
     acc.current = 0
     const g = useGame.getState().game
     if (!g) return
@@ -615,7 +683,8 @@ function SlotBoxes() {
         const sku = g.skus[sl.skuId]
         const fill = sl.actual / sku.unitsPerSlot
         const k = fill > 0.66 ? 3 : fill > 0.33 ? 2 : 1
-        const color = mix(P.cardboard, sku.color, 0.28)
+        let color = boxColor.get(sku.color)
+        if (!color) boxColor.set(sku.color, (color = new THREE.Color(mix(P.cardboard, sku.color, 0.28))))
         const z0 = r.pos.z - RACK_LEN / 2 + sl.bay * BAY + 0.22
         for (let i = 0; i < k && n < MAX; i++) {
           dummy.position.set(r.pos.x + (i % 2 ? 0.12 : -0.12), LEVEL_Y[sl.level] + 0.22, z0 + i * 0.37 + 0.02)
@@ -623,7 +692,7 @@ function SlotBoxes() {
           dummy.rotation.set(0, (i % 2) * 0.08, 0)
           dummy.updateMatrix()
           ref.current.setMatrixAt(n, dummy.matrix)
-          ref.current.setColorAt(n, tmpColor.set(color))
+          ref.current.setColorAt(n, color)
           n++
         }
       }
@@ -759,7 +828,7 @@ function PackTable({ id, x, z }: { id: string; x: number; z: number }) {
         <torusGeometry args={[0.07, 0.03, 6, 12]} />
         <meshStandardMaterial color="#c9b38a" />
       </mesh>
-      <mesh ref={boxRef} position={[0, 1.02, 0]} castShadow>
+      <mesh ref={boxRef} userData={{ live: true }} position={[0, 1.02, 0]} castShadow>
         <boxGeometry args={[0.42, 0.28, 0.34]} />
         <meshStandardMaterial color="#e0b07c" />
       </mesh>

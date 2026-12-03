@@ -4,7 +4,7 @@
  * 人は「今いる場所 → 通路 → 目的地の前」と直角に歩く。
  */
 import { config } from './config'
-import type { GameState, Layout, Rack, Slot, Spot, Vec2 } from './types'
+import type { GameState, Layout, Order, Rack, Slot, Spot, Vec2 } from './types'
 
 export const DEPTH = 13
 export const MAIN_AISLE_Z = 7.4
@@ -14,26 +14,42 @@ export const LEVELS = 4
 export const BAYS = 4
 export const LEVEL_Y = [0.12, 0.62, 1.12, 1.62]
 
-/** 奥に増築した時の奥の壁 */
-export const BACK_Z = -5.8
+/** 横幅の上限。これより大きくする時は奥へ広げる（細長い倉庫にしない。ADR-0050） */
+export const MAX_WIDTH = 56
+/** ラックの列（横 1 列）の間隔と、列の間の横の通路 */
+const ROW = 6
+const CROSS_Z = 0.4
+/** 何列目か（手前が 0）。奥ほど大きい */
+export function rowOf(z: number): number {
+  return z >= CROSS_Z ? 0 : 1 + Math.floor((CROSS_Z - z) / ROW)
+}
+const perRow = (width: number) => Math.floor((width - 8) / 2)
+/** 奥の壁の位置（1 列なら 0） */
+const backOf = (rows: number) => (rows <= 1 ? 0 : 0.2 - ROW * (rows - 1))
+export function rowsOf(l: Layout): number {
+  return (l.back ?? 0) < 0 ? 1 + Math.round((0.2 - l.back!) / ROW) : 1
+}
 
-export function buildLayout(width: number, deep = false): Layout {
-  const nRacks = Math.floor((width - 8) / 2)
+export function buildLayout(width: number, rows = 1, tables = 0): Layout {
   const rackSpots: Spot[] = []
-  for (let i = 0; i < nRacks; i++) {
-    rackSpots.push({ id: `R${i + 1}`, pos: { x: 5 + 2 * i, z: RACK_Z0 + (BAY * BAYS) / 2 }, used: false })
-  }
-  // 奥の 2 列目：同じ縦の通路の延長に並ぶ。遠いので歩く時間は長い（よく出る商品は手前に）
-  if (deep) for (let i = 0; i < nRacks; i++) rackSpots.push({ id: `B${i + 1}`, pos: { x: 5 + 2 * i, z: -0.2 - (BAY * BAYS) / 2 }, used: false })
+  for (let r = 0; r < rows; r++)
+    for (let i = 0; i < perRow(width); i++) {
+      rackSpots.push({ id: `${r === 0 ? 'R' : r === 1 ? 'B' : `D${r}-`}${i + 1}`, pos: { x: 5 + 2 * i, z: RACK_Z0 + (BAY * BAYS) / 2 - ROW * r }, used: false })
+    }
   const tableSpots: Spot[] = [14, 15.8, 17.6].map((x, i) => ({ id: `T${i + 1}`, pos: { x, z: 10.6 }, used: false }))
-  // 24m を超えた分は 16m ごとに梱包台の場所を 2 つ足す
-  for (let extra = 24, n = tableSpots.length; extra + 16 <= width; extra += 16) {
-    for (const dx of [1, 3]) tableSpots.push({ id: `T${++n}`, pos: { x: extra + dx, z: 10.6 }, used: false })
+  // 24m を超えた分は 16m ごとに梱包台の場所を 2 つ足す。tables：奥に広げた分も足した、必要な数
+  for (let extra = 24; extra + 16 <= width; extra += 16) {
+    for (const dx of [1, 3]) tableSpots.push({ id: `T${tableSpots.length + 1}`, pos: { x: extra + dx, z: 10.6 }, used: false })
   }
+  // 足りない分は、空いている所（手前の列 → 壁ぎわの列）に足す
+  for (const z of [10.6, 12.3])
+    for (let x = 25; x + 1 < width && tableSpots.length < tables; x += 2) {
+      if (!tableSpots.some((t) => t.pos.z === z && Math.abs(t.pos.x - x) < 1.7)) tableSpots.push({ id: `T${tableSpots.length + 1}`, pos: { x, z }, used: false })
+    }
   return {
     width,
     depth: DEPTH,
-    back: deep ? BACK_Z : 0,
+    back: backOf(rows),
     mainAisleZ: MAIN_AISLE_Z,
     rackSpots,
     tableSpots,
@@ -47,12 +63,84 @@ export function buildLayout(width: number, deep = false): Layout {
   }
 }
 
-/** 幅が変わった時（借り増し）に、使っている場所を引き継いで作り直す */
-export function rebuildLayout(old: Layout, width: number): Layout {
-  const l = buildLayout(width, (old.back ?? 0) < 0)
-  for (const sp of l.rackSpots) sp.used = old.rackSpots.find((o) => o.id === sp.id)?.used ?? false
-  for (const sp of l.tableSpots) sp.used = old.tableSpots.find((o) => o.id === sp.id)?.used ?? false
+/** 広げた時に、使っている場所を引き継いで作り直す。番号は場所（座標）で引き継ぐ（引っ越した会社は番号と場所の並びが違うため） */
+export function rebuildLayout(old: Layout, width: number, rows = rowsOf(old), addTables = 0): Layout {
+  const l = buildLayout(width, rows, old.tableSpots.length + addTables)
+  const carry = (spots: Spot[], before: Spot[]) => {
+    const same = (a: Spot, b: Spot) => Math.abs(a.pos.x - b.pos.x) < 0.01 && Math.abs(a.pos.z - b.pos.z) < 0.01
+    const taken = new Set(before.map((o) => o.id))
+    for (const sp of spots) {
+      const o = before.find((b) => same(b, sp))
+      if (o) Object.assign(sp, { id: o.id, used: o.used })
+      else {
+        for (let n = 2, id = sp.id; taken.has(sp.id); n++) sp.id = `${id}_${n}`
+        taken.add(sp.id)
+      }
+    }
+    // 前の場所が新しい図にない時は、そのまま残す（置いてある物を失わない）
+    for (const o of before) if (!spots.some((sp) => sp.id === o.id)) spots.push(o)
+  }
+  carry(l.rackSpots, old.rackSpots)
+  carry(l.tableSpots, old.tableSpots)
   return l
+}
+
+/**
+ * 横に長すぎる倉庫を、奥行きのある形に引っ越す（前の版のセーブを開いた時に 1 回だけ）。
+ * ラック・在庫・梱包台・棚番はそのまま、場所だけが変わる。家賃も変わらない。作業中の人は、今の手順の時間のまま新しい道を歩く。
+ */
+export function reshape(s: GameState): boolean {
+  const old = s.layout
+  if (old.width <= MAX_WIDTH) return false
+  const n = old.rackSpots.length
+  const l = buildLayout(MAX_WIDTH, Math.ceil(n / perRow(MAX_WIDTH)), old.tableSpots.length)
+  const moved = (spots: Spot[], before: Spot[]) => {
+    // 使っている場所から順に、手前へ詰める
+    const order = [...before.filter((o) => o.used), ...before.filter((o) => !o.used)]
+    const at = new Map<string, Vec2>()
+    const ids = new Set(order.map((o) => o.id))
+    spots.forEach((sp, i) => {
+      const o = order[i]
+      if (o) {
+        at.set(o.id, sp.pos)
+        Object.assign(sp, { id: o.id, used: o.used })
+      } else {
+        for (let k = 2, id = sp.id; ids.has(sp.id); k++) sp.id = `${id}_${k}`
+        ids.add(sp.id)
+      }
+    })
+    return at
+  }
+  const rackAt = moved(l.rackSpots, old.rackSpots)
+  const tableAt = moved(l.tableSpots, old.tableSpots)
+  const near = (a: Vec2, b: Vec2) => Math.abs(a.x - b.x) < 0.05 && Math.abs(a.z - b.z) < 0.05
+  const pairs: [Vec2, Vec2][] = []
+  for (const r of s.racks) {
+    const to = rackAt.get(r.spotId)!
+    const dx = to.x - r.pos.x
+    const dz = to.z - r.pos.z
+    for (const id of r.slotIds) {
+      const sl = s.slots[id]
+      const from = sl.access
+      sl.access = { x: from.x + dx, z: from.z + dz }
+      pairs.push([from, sl.access])
+    }
+    r.pos = { ...to }
+  }
+  for (const t of s.tables) {
+    const to = tableAt.get(t.spotId)!
+    pairs.push([{ x: t.pos.x, z: t.pos.z - 0.8 }, { x: to.x, z: to.z - 0.8 }], [t.pos, { ...to }])
+    t.pos = { ...to }
+  }
+  const map = (p: Vec2): Vec2 => ({ ...(pairs.find(([a]) => near(a, p))?.[1] ?? { x: Math.min(p.x, MAX_WIDTH - 1), z: p.z < MAIN_AISLE_Z ? MAIN_AISLE_Z : p.z }) })
+  const path = (p: Vec2[]) => route(map(p[0]), map(p[p.length - 1]))
+  for (const w of s.staff) {
+    w.pos = map(w.pos)
+    if (w.move) w.move.path = path(w.move.path)
+    for (const st of w.steps) if (st.path) st.path = path(st.path)
+  }
+  s.layout = l
+  return true
 }
 
 export function rackCode(i: number): string {
@@ -86,10 +174,17 @@ export function makeRack(s: GameState, spot: Spot): Rack {
   return rack
 }
 
-/** 直角の道（通路を経由）。同じ縦の通路の中ならまっすぐ */
+/**
+ * 直角の道（通路を経由）。同じ縦の通路の中ならまっすぐ。
+ * 奥の列どうしの移動は、列の間の横の通路のうち、いちばん近いものを通る（手前の大通路まで戻らない）。
+ */
 export function route(a: Vec2, b: Vec2): Vec2[] {
   if (Math.abs(a.x - b.x) < 0.01) return [a, b]
-  const z = MAIN_AISLE_Z
+  let z = MAIN_AISLE_Z
+  if (Math.max(a.z, b.z) < MAIN_AISLE_Z - 0.01 && Math.min(a.z, b.z) < CROSS_Z) {
+    const cost = (q: number) => Math.abs(a.z - q) + Math.abs(b.z - q)
+    for (let q = CROSS_Z; q > Math.min(a.z, b.z); q -= ROW) if (cost(q) < cost(z) - 1e-9) z = q
+  }
   const pts: Vec2[] = [a]
   if (Math.abs(a.z - z) > 0.01) pts.push({ x: a.x, z })
   pts.push({ x: b.x, z })
@@ -133,6 +228,15 @@ export function slotList(s: GameState): Slot[] {
   const list = s.racks.flatMap((r) => r.slotIds.map((id) => s.slots[id]))
   slotMemo.set(s, { racks: s.racks, n: s.racks.length, slots: s.slots, list })
   return list
+}
+
+/** 注文を番号で引く。注文は「後ろに足す」か「配列ごと作り直す」だけなので、足された分だけ索引に入れる（毎回全部を探さない） */
+const orderMemo = new WeakMap<GameState, { arr: Order[]; n: number; map: Map<string, Order> }>()
+export function orderById(s: GameState, id: string | undefined): Order | undefined {
+  let m = orderMemo.get(s)
+  if (!m || m.arr !== s.orders || m.n > s.orders.length) orderMemo.set(s, (m = { arr: s.orders, n: 0, map: new Map() }))
+  for (; m.n < s.orders.length; m.n++) m.map.set(s.orders[m.n].id, s.orders[m.n])
+  return id === undefined ? undefined : m.map.get(id)
 }
 
 export function totalSlots(s: GameState): number {

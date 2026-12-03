@@ -84,3 +84,11 @@ it('前の版の保存（会社の番号なし）も、中身を見て守る。�
   cloud.get('1:slot1')!.summary = cloud.get('1:slot1')!.summary.replace(/\d+日目/, '99日目')
   await expect(saveTo('slot1', same)).rejects.toBeInstanceOf(SaveConflict)
 })
+
+it('保存では、出荷済みの注文の道のりを省く（遊んでいる状態は変えない）', () => {
+  const s = newCompany(1)
+  const o = { id: 'o1', status: 'shipped', trail: [{ t: 1 }] } as unknown as (typeof s.orders)[number]
+  s.orders.push(o)
+  expect(JSON.parse(serialize(s)).orders[0].trail).toBeUndefined()
+  expect(o.trail).toHaveLength(1)
+})

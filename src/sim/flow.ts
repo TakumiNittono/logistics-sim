@@ -14,7 +14,7 @@ import * as rng from './rng'
 import type { Customer, GameState, Kpi, MonthStat, Order, StageLot } from './types'
 import { resetMonthHours } from './staff'
 import { dispatchWork, retryBackorders } from './work'
-import { slotsByCustomer } from './warehouse'
+import { slotsByCustomer, orderById } from './warehouse'
 import { b2bLines, demandMult, endTemps, expirySweep, part2, peakNotice, peakOf, returnsBacklog } from './part2'
 import { accuracy, checkForecast, planPartTime, planRelocations, replenishMult } from './ai'
 import { checkRank, judgeChallenges, newChallenges } from './career'
@@ -211,7 +211,7 @@ export function inboundUnloaded(s: GameState, id: string): void {
 export function pickupArrive(s: GameState): void {
   const n = { hayate: 0, koguma: 0 }
   for (const p of s.parcels) {
-    const o = s.orders.find((x) => x.id === p.orderId)
+    const o = orderById(s, p.orderId)
     if (o) n[carrierOf(o).id]++
   }
   const b2b = s.customers.some((c) => c.status === 'active' && c.b2b)

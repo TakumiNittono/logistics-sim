@@ -2,6 +2,7 @@
  * WMS「要対応（TOP010）」：事務所の仕事（例外処理・承認）。
  * 流れが止まった時だけ、ここに仕事が来る。対応を選ぶと、その結果と「本物の現場ならどうするか」が出る。
  */
+import { orderById } from '../../sim/warehouse'
 import { useGame } from '../../game/store'
 import { fmtTime } from '../../sim/calendar'
 import { orderNo } from '../../sim/codes'
@@ -124,7 +125,7 @@ export function OfficeTasks({ g }: { g: GameState }) {
 
 function Detail({ g, it, onOrder }: { g: GameState; it: OfficeItem; onOrder: (id: string) => void }) {
   const st = (id: string) => {
-    const o = g.orders.find((x) => x.id === id)
+    const o = orderById(g, id)
     return !o ? '（見つからない）' : { waiting: '受注（未引当）', picking: 'ピッキング中', packed: '梱包済・集荷待ち', shipped: '出荷済み', backorder: '欠品' }[o.status]
   }
   if (it.kind === 'importError' || it.kind === 'linkDown')

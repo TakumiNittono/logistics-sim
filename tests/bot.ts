@@ -63,7 +63,7 @@ export function sensibleDay(s: GameState): void {
     if (!(free < 14 + s.racks.length && cash(s) > 400_000)) break
     const spot = s.layout.rackSpots.find((x) => !x.used)
     if (spot) dispatch(s, { type: 'placeRack', spotId: spot.id })
-    else if (cash(s) > 1_000_000) dispatch(s, { type: 'expand' })
+    else if (cash(s) > 1_000_000) dispatch(s, { type: s.layout.width + config.expansion.width > 56 ? 'expandBack' : 'expand' })
     else break
   }
   // 人：この 1 週間の残業と遅れを見て、1 人ずつ雇う

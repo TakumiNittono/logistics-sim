@@ -2,20 +2,24 @@
  * 事務所の PC の WMS 画面（docs/08 §7.1）。業務用の画面に寄せる（表が多い・番号で探す・状態の色）。
  * WMS を入れていない時は、同じ形で「紙の帳簿」を見せる（ズレていても気づけない、を見せる）。
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { fmtDate, fmtTime } from '../../sim/calendar'
 import { asnNo, carrierOf, fmtTracking, gs1Text, itfOf, janOf, locCode, lotNo, orderNo, trackingNo } from '../../sim/codes'
-import { SYS } from '../../sim/trace'
+import { DEVICE, SYS, deviceOf } from '../../sim/trace'
 import type { GameState, Order, ShippedRecord, Slot, SysId, Tx, TxKind } from '../../sim/types'
 import { useGame } from '../../game/store'
 import { slotList } from '../../sim/warehouse'
 import { Barcode } from '../Barcode'
 import { Handy } from './Handy'
+import { PrintPreview, Table, downloadCsv } from './Grid'
+import { Cond } from './Screens2'
 import { TimeView } from './TimeView'
 import { ALL_ITEMS, MENU, ROLE, canOpen } from './roles'
 import { Clients, Items, Locations, PickList, Shipping, Users } from './Screens2'
 import { OfficeTasks } from './Office'
 import { openItems } from '../../sim/office'
+import { FLOW, PHASE, STUCK, jobsByOrder, phaseOf, type Phase } from '../../sim/orderflow'
+import { OrderFlow } from '../OrderFlow'
 
 export const KIND: Record<TxKind, { label: string; color: string }> = {
   order: { label: '受注', color: 'bg-indigo-100 text-indigo-800' },
@@ -49,7 +53,29 @@ export function WmsScreen() {
   const setXray = useGame((s) => s.setXray)
   const client = useGame((s) => s.wmsClient)
   const setClient = useGame((s) => s.setWmsClient)
-  const say = useGame((s) => s.say)
+  const [printing, setPrinting] = useState(false)
+  const [tabs, setTabs] = useState<string[]>([])
+  const [msg, setMsg] = useState('')
+  const keys = useRef<Record<string, () => void>>({})
+  const tab = screen?.tab
+  useEffect(() => {
+    if (!tab) return setTabs([])
+    setPrinting(false)
+    setMsg('')
+    setTabs((x) => (x.includes(tab) ? x : [...x, tab].slice(-8)))
+  }, [tab])
+  // ファンクションキーは本物のキーでも動く
+  useEffect(() => {
+    if (!tab) return
+    const on = (e: KeyboardEvent) => {
+      const f = keys.current[e.key]
+      if (!f || e.metaKey || e.ctrlKey || e.altKey) return
+      e.preventDefault()
+      f()
+    }
+    window.addEventListener('keydown', on)
+    return () => window.removeEventListener('keydown', on)
+  }, [tab])
   if (!screen || !g) return null
   const on = g.company.wms === 'active'
   const item = ALL_ITEMS.find((t) => t.id === screen.tab) ?? ALL_ITEMS[0]
@@ -62,12 +88,16 @@ export function WmsScreen() {
   const handies = g.staff.filter((w) => w.firedT === null && w.scanner && w.state !== 'off').length
   const nTasks = openItems(g).length
   const fkeys: { k: string; label: string; run: () => void }[] = [
-    { k: 'F1', label: 'ヘルプ', run: () => say(`${item.code} ${item.label}：${item.desc}`) },
-    { k: 'F5', label: '再表示', run: () => say('最新の状態を表示しました') },
-    { k: 'F8', label: 'CSV出力', run: () => say(`${item.label} を CSV で出力しました（ゲームではファイルは作りません）`) },
-    { k: 'F9', label: '印刷', run: () => say(`${item.label} をプリンターに送りました（ゲームでは印刷しません）`) },
+    { k: 'F1', label: 'ヘルプ', run: () => setMsg(`I-0010 ${item.code} ${item.label}：${item.desc}`) },
+    { k: 'F5', label: '再表示', run: () => { useGame.getState().bump(); setMsg(`I-0011 最新の状態を表示しました（${fmtTime(g.time)}）`) } },
+    { k: 'F8', label: 'CSV出力', run: () => {
+      const n = allowed ? downloadCsv(`${item.code}_${item.label}`) : null
+      setMsg(n === null ? 'W-0020 出力する一覧がありません' : `I-0020 ${n.toLocaleString()} 件を CSV に出力しました（ダウンロードフォルダ）`)
+    } },
+    { k: 'F9', label: '印刷イメージ', run: () => allowed && setPrinting(true) },
     { k: 'F12', label: '閉じる', run: close },
   ]
+  keys.current = Object.fromEntries(fkeys.map((f) => [f.k, f.run]))
   return (
     <div className="pointer-events-auto absolute inset-3 z-40 flex flex-col overflow-hidden rounded-lg bg-[#eef1f5] shadow-2xl ring-1 ring-slate-500">
       {/* システムのヘッダー：製品名・倉庫・荷主・業務日・ログイン中のユーザー */}
@@ -128,6 +158,18 @@ export function WmsScreen() {
           ))}
         </nav>
         <main className="flex min-w-0 flex-1 flex-col">
+          {/* 開いている画面のタブ */}
+          <div className="flex gap-0.5 border-b border-[#1f3a5f] bg-[#cdd6e1] px-1 pt-1 text-[11px]">
+            {tabs.map((id) => {
+              const x = ALL_ITEMS.find((i) => i.id === id)
+              return x ? (
+                <span key={id} className={`flex items-center gap-1 rounded-t border border-b-0 px-2 py-0.5 ${id === item.id ? 'border-[#1f3a5f] bg-white font-bold text-[#1f3a5f]' : 'border-slate-400 bg-[#e3e8ef] text-slate-600'}`}>
+                  <button onClick={() => open(x.id)}>{x.label}</button>
+                  {id !== item.id && <button title="タブを閉じる" onClick={() => setTabs(tabs.filter((y) => y !== id))}>×</button>}
+                </span>
+              ) : null
+            })}
+          </div>
           {/* 画面のタイトル行：画面 ID・業務の場所 */}
           <div className="flex items-center gap-3 border-b border-slate-300 bg-white px-4 py-1.5">
             <span className="rounded bg-slate-200 px-1.5 font-mono text-[11px] text-slate-600">{item.code}</span>
@@ -161,6 +203,8 @@ export function WmsScreen() {
               </>
             )}
           </div>
+          {/* メッセージ欄 */}
+          <div className={`border-t border-slate-300 bg-white px-3 py-0.5 font-mono text-[11px] ${msg.startsWith('W') ? 'text-amber-700' : 'text-sky-800'}`}>{msg || 'I-0000 準備完了'}</div>
           {/* ファンクションキー（業務システムによくある下の帯） */}
           <div className="flex gap-1 border-t border-slate-300 bg-[#dde3ea] px-2 py-1">
             {fkeys.map((f) => (
@@ -171,6 +215,7 @@ export function WmsScreen() {
           </div>
         </main>
       </div>
+      {printing && <PrintPreview title={item.label} code={item.code} company={g.company.name} when={`${fmtDate(g.time)} ${fmtTime(g.time)}`} user={role.user} onClose={() => setPrinting(false)} />}
       {/* 状態バー */}
       <footer className="flex gap-4 bg-[#1f3a5f] px-3 py-0.5 text-[10px] text-sky-100">
         <span>● サーバー接続：正常</span>
@@ -196,42 +241,6 @@ function NoAccess({ roleName, label }: { roleName: string; label: string }) {
 }
 
 // ───────────── 部品 ─────────────
-
-export function Table({ head, rows, onRow, active }: { head: string[]; rows: React.ReactNode[][]; onRow?: (i: number) => void; active?: number }) {
-  return (
-    <div className="overflow-auto rounded-lg bg-white ring-1 ring-slate-300">
-      <table className="w-full text-xs">
-        <thead className="sticky top-0 bg-slate-200 text-left text-slate-600">
-          <tr>
-            {head.map((h) => (
-              <th key={h} className="whitespace-nowrap px-2 py-1.5 font-bold">
-                {h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.length === 0 && (
-            <tr>
-              <td colSpan={head.length} className="px-2 py-6 text-center text-slate-400">
-                データがありません
-              </td>
-            </tr>
-          )}
-          {rows.map((r, i) => (
-            <tr key={i} onClick={onRow ? () => onRow(i) : undefined} className={`border-t border-slate-100 ${onRow ? 'cursor-pointer hover:bg-sky-50' : ''} ${active === i ? 'bg-sky-100' : ''}`}>
-              {r.map((c, j) => (
-                <td key={j} className="whitespace-nowrap px-2 py-1">
-                  {c}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  )
-}
 
 function Card({ title, value, sub, tone, onClick }: { title: string; value: React.ReactNode; sub?: React.ReactNode; tone?: 'bad' | 'warn' | 'good'; onClick?: () => void }) {
   const c = tone === 'bad' ? 'text-rose-600' : tone === 'warn' ? 'text-amber-600' : tone === 'good' ? 'text-emerald-700' : 'text-slate-800'
@@ -265,7 +274,7 @@ function Home({ g }: { g: GameState }) {
   const today = Math.floor(g.time / 86400)
   const ibToday = g.inbounds.filter((i) => Math.floor(i.arriveT / 86400) === today)
   const st = (k: Order['status']) => g.orders.filter((o) => o.status === k).length
-  const shippedToday = (g.shipped ?? []).filter((x) => Math.floor(x.shippedT / 86400) === today).length
+  const shippedToday = g.orders.filter((o) => o.status === 'shipped' && Math.floor(o.shippedT! / 86400) === today).length
   const diffs = g.inbounds.flatMap((i) => i.lines.filter((l) => l.inspected !== undefined && i.status === 'done' && l.inspected !== l.declared)).length
   const lastErr = [...(g.txlog ?? [])].reverse().filter((t) => t.ok === false).slice(0, 5)
   return (
@@ -285,7 +294,7 @@ function Home({ g }: { g: GameState }) {
               .map((w) => (
                 <button key={w.id} onClick={() => open('work', w.id)} className="flex w-full justify-between rounded px-1 hover:bg-sky-50">
                   <span>
-                    {w.scanner ? '📟' : '📄'} {w.name}
+                    {DEVICE[deviceOf(g, w)].icon} {w.name}
                   </span>
                   <span className="truncate pl-3 text-slate-500">{w.doing}</span>
                 </button>
@@ -319,11 +328,20 @@ function Home({ g }: { g: GameState }) {
 
 function Inbound({ g, sel, client }: { g: GameState; sel?: string; client: string | null }) {
   const open = useGame((s) => s.openScreen)
-  const list = [...g.inbounds].filter((i) => !client || i.customerId === client).reverse().slice(0, 60)
+  const [st, setSt] = useState('')
+  const [no, setNo] = useState('')
+  const [labels, setLabels] = useState(false)
+  const list = [...g.inbounds].filter((i) => (!client || i.customerId === client) && (!st || i.status === st) && (!no || asnNo(i.id).toUpperCase().includes(no.trim().toUpperCase()))).reverse()
   const ib = g.inbounds.find((x) => x.id === sel) ?? list[0]
   const ST = { scheduled: '予定', arrived: '到着・荷下ろし中', unloaded: '検品・棚入れ中', done: '完了' }
   return (
-    <div className="grid grid-cols-[1fr_1.2fr] gap-4">
+    <div>
+    <Cond count={`${list.length} 件`}>
+      <label>入荷予定番号 <input value={no} onChange={(e) => setNo(e.target.value)} className="w-36 border border-slate-400 bg-[#fffde9] px-1 font-mono" /></label>
+      <label>状態 <select value={st} onChange={(e) => setSt(e.target.value)} className="border border-slate-400"><option value="">すべて</option>{Object.entries(ST).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+      <button onClick={() => { setNo(''); setSt('') }} className="border border-slate-400 bg-slate-100 px-2">条件クリア</button>
+    </Cond>
+    <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)] gap-4 [&>*]:min-w-0">
       <Table
         head={['入荷予定番号', '荷主', '到着', '状態', '品目']}
         rows={list.map((i) => [<b className="font-mono">{asnNo(i.id)}</b>, custName(g, i.customerId), `${fmtDate(i.arriveT)} ${fmtTime(i.arriveT)}`, ST[i.status], i.lines.length])}
@@ -337,41 +355,66 @@ function Inbound({ g, sel, client }: { g: GameState; sel?: string; client: strin
               <b className="font-mono text-base">{asnNo(ib.id)}</b>
               <span className="text-xs text-slate-500">{custName(g, ib.customerId)}</span>
             </div>
-            <Barcode kind="code128" value={asnNo(ib.id)} height={28} module={1.2} />
-            <p className="mt-1 text-[11px] text-slate-500">荷主の基幹システムから届いた「入荷予定データ（ASN）」。検品で読んだ数と予定の数を照らし合わせます。</p>
+            <p className="mt-1 text-[11px] text-slate-500">
+              荷主から先に届いた「入荷予定データ（ASN）」。番号と予定数は、荷物が届く前から分かっています。荷物が届いて、ハンディで読んで数えると「実績」が埋まります。
+            </p>
+            <div className="mt-1 flex items-center gap-3 text-xs">
+              <span>
+                検品済み <b className="num">{ib.lines.filter((l) => l.inspected !== undefined).length}</b> / {ib.lines.length} 品目
+              </span>
+              <button onClick={() => setLabels(!labels)} className="border border-slate-400 bg-slate-100 px-2 hover:bg-sky-50">
+                🖨 {labels ? '印刷用バーコードを閉じる' : '印刷用バーコード'}
+              </button>
+            </div>
+          </div>
+          {labels && (
+            <div className="flex flex-wrap gap-3 border border-slate-400 bg-white p-3">
+              <p className="w-full text-[11px] text-slate-500">紙やラベルに印刷するための絵です。ここに出ていても、まだ読んだことにはなりません（下の 2 つは、一番上の商品の例）。</p>
+              <div>
+                <div className="text-[11px] text-slate-500">入荷予定リスト用（ASN の番号）</div>
+                <Barcode kind="code128" value={asnNo(ib.id)} height={36} module={1.2} />
+              </div>
+              {ib.lines[0] && (
+                <>
+                  <div>
+                    <div className="text-[11px] text-slate-500">ケースのバーコード（ITF-14）</div>
+                    <Barcode kind="itf14" value={itfOf(ib.lines[0].skuId)} height={36} module={1.1} />
+                  </div>
+                  <div className="max-w-full overflow-x-auto">
+                    <div className="text-[11px] text-slate-500">{ib.lines[0].exp ? 'ロット・期限（GS1-128）' : '商品（GS1-128・期限なし）'}</div>
+                    <Barcode kind="gs1128" value={gs1Text(ib.lines[0].skuId, ib.lines[0].exp, ib.lines[0].exp ? lotNo(ib.id, ib.lines[0].skuId) : undefined)} height={36} module={1} />
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+          <div className="flex gap-3 text-[11px]">
+            <span><b className="bg-sky-100 px-1 text-sky-800">予</b> 荷主から先に届いた予定</span>
+            <span><b className="bg-emerald-100 px-1 text-emerald-800">実</b> 現場で読んで数えた実績</span>
+            <span className="text-slate-500">印なし：商品マスタ（契約の時に登録）</span>
           </div>
           <Table
-            head={['商品', 'JAN', 'ケース', '予定', '検品数', '差異', 'ロット', '期限']}
+            head={['商品', 'JAN', '予 ケース', '予 数量', '実 検品数', '実 差異', 'ロット', '期限']}
             rows={ib.lines.map((l) => {
-              const sku = g.skus[l.skuId]
               const insp = l.inspected
-              const diff = insp === undefined ? '' : insp - l.declared
+              const done = insp !== undefined
+              const diff = done ? insp - l.declared : 0
+              const plan = (v: string) => (done ? <span className="text-emerald-800">{v}</span> : <span className="text-sky-700"><b className="mr-1 bg-sky-100 text-[10px]">予</b>{v}</span>)
               return [
-                sku?.name ?? l.skuId,
+                g.skus[l.skuId]?.name ?? l.skuId,
                 <span className="font-mono">{janOf(l.skuId)}</span>,
-                l.cases,
-                l.declared,
-                insp ?? '−',
-                diff === '' ? '' : <span className={diff === 0 ? 'text-emerald-700' : 'font-bold text-rose-600'}>{diff === 0 ? '一致' : diff > 0 ? `+${diff}` : diff}</span>,
-                <span className="font-mono">{lotNo(ib.id)}</span>,
-                l.exp ? fmtDate(l.exp * 86400) : '−',
+                <span className="num text-sky-800">{l.cases}</span>,
+                <span className="num text-sky-800">{l.declared}</span>,
+                done ? <b className="num text-emerald-800">{insp}</b> : <span className="text-slate-400">未検品</span>,
+                !done ? '' : <span className={diff === 0 ? 'text-emerald-700' : 'font-bold text-rose-600'}>{diff === 0 ? '一致' : diff > 0 ? `+${diff}` : diff}</span>,
+                l.exp ? plan(lotNo(ib.id, l.skuId)) : <span className="text-slate-400">管理なし</span>,
+                l.exp ? plan(fmtDate(l.exp * 86400)) : <span className="text-slate-400">−</span>,
               ]
             })}
           />
-          {ib.lines[0] && (
-            <div className="flex flex-wrap gap-3 rounded-lg bg-white p-3 ring-1 ring-slate-300">
-              <div>
-                <div className="text-[11px] text-slate-500">ケースのバーコード（ITF-14）</div>
-                <Barcode kind="itf14" value={itfOf(ib.lines[0].skuId)} height={36} module={1.1} />
-              </div>
-              <div>
-                <div className="text-[11px] text-slate-500">ロット・期限（GS1-128）</div>
-                <Barcode kind="gs1128" value={gs1Text(ib.lines[0].skuId, ib.lines[0].exp, lotNo(ib.id))} height={36} module={1} />
-              </div>
-            </div>
-          )}
         </div>
       )}
+    </div>
     </div>
   )
 }
@@ -385,22 +428,53 @@ function Stock({ g, sel, xray, client }: { g: GameState; sel?: string; xray: boo
     const list = slotList(g).filter((x) => x.book > 0 || x.bookSkuId || (xray && x.actual > 0))
     const k = q.trim().toLowerCase()
     return list.filter((x) => {
-      if (!k) return true
       const id = x.bookSkuId ?? x.skuId
       const sku = id ? g.skus[id] : null
       if (client && sku?.customerId !== client) return false
+      if (!k) return true
       return locCode(g, x).toLowerCase().includes(k) || (sku && (sku.name.toLowerCase().includes(k) || janOf(sku.id).includes(k)))
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [g, g.time, q, xray, client])
   const cur: Slot | undefined = (sel && g.slots[sel]) || rows[0]
+  const [by, setBy] = useState<'loc' | 'sku'>('loc')
+  // 商品別：良品在庫（帳簿）− 引当済 − 保留（差異の承認待ち）＝ 有効在庫（あと何個売ってよいか）
+  const sums = useMemo(() => {
+    const m = new Map<string, { locs: number; book: number; out: number; hold: number; inc: number; exp: number | null }>()
+    if (by === 'sku')
+      for (const x of rows) {
+        const id = x.bookSkuId ?? x.skuId
+        if (!id) continue
+        const a = m.get(id) ?? m.set(id, { locs: 0, book: 0, out: 0, hold: 0, inc: 0, exp: null }).get(id)!
+        a.locs++
+        a.book += x.book
+        a.out += x.hold ? 0 : x.outgoing
+        a.hold += x.hold ? x.book : 0
+        a.inc += x.incoming
+        if (x.exp != null && (a.exp === null || x.exp < a.exp)) a.exp = x.exp
+      }
+    return [...m]
+  }, [rows, by])
   return (
-    <div className="grid grid-cols-[1.4fr_1fr] gap-4">
+    <div className="grid grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)] gap-4 [&>*]:min-w-0">
       <div className="space-y-2">
-        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="棚番（例 A-01）・商品名・JAN で探す" className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm" />
+        <Cond count={by === 'loc' ? `${rows.length} ロケ` : `${sums.length} 商品`}>
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="棚番（例 A-01）・商品名・JAN" className="w-60 border border-slate-400 bg-[#fffde9] px-1" />
+          {(['loc', 'sku'] as const).map((x) => (
+            <label key={x} className="flex items-center gap-1"><input type="radio" checked={by === x} onChange={() => setBy(x)} />{x === 'loc' ? 'ロケーション別' : '商品別（有効在庫）'}</label>
+          ))}
+          <button onClick={() => setQ('')} className="border border-slate-400 bg-slate-100 px-2">条件クリア</button>
+        </Cond>
+        {by === 'sku' ? (
+          <Table
+            head={['商品コード', '商品', '荷主', 'ロケ数', '良品在庫', '引当済', '保留', '有効在庫', '入庫予定', '一番近い期限']}
+            rows={sums.map(([id, a]) => [<b className="font-mono">{id.toUpperCase()}</b>, g.skus[id]?.name ?? '', custName(g, g.skus[id]?.customerId ?? ''), a.locs, a.book, a.out, a.hold, <b className={a.book - a.out - a.hold <= 0 ? 'text-rose-600' : ''}>{a.book - a.out - a.hold}</b>, a.inc, a.exp ? fmtDate(a.exp * 86400) : '−'])}
+            onRow={(i) => { setQ(janOf(sums[i][0])); setBy('loc') }}
+          />
+        ) : (
         <Table
           head={['棚番', '荷主', '商品', 'JAN', '期限', '帳簿数', '引当中', '入庫予定', ...(xray ? ['実物（裏側）'] : [])]}
-          rows={rows.slice(0, 300).map((x) => {
+          rows={rows.map((x) => {
             const id = x.bookSkuId ?? x.skuId
             const sku = id ? g.skus[id] : null
             const diff = x.book !== x.actual || (x.actual > 0 && x.bookSkuId !== x.skuId)
@@ -422,6 +496,7 @@ function Stock({ g, sel, xray, client }: { g: GameState; sel?: string; xray: boo
           onRow={(i) => open('stock', rows[i].id)}
           active={cur ? rows.indexOf(cur) : undefined}
         />
+        )}
         <p className="text-[11px] text-slate-500">{rows.length}区画。WMS の「帳簿数」は、スキャンと入力の積み重ね。実物と合っているかは、棚卸をするまで分かりません。</p>
       </div>
       {cur && <SlotCard g={g} sl={cur} xray={xray} />}
@@ -530,47 +605,75 @@ function Outbound({ g, client }: { g: GameState; client: string | null }) {
     const r = command(cmd)
     say(r.ok ? done : (r.msg ?? 'できませんでした'))
   }
-  const [f, setF] = useState<Order['status'] | 'all'>('all')
-  const live = g.orders.filter((o) => o.status !== 'shipped' && (!client || o.customerId === client))
-  const list = (f === 'all' ? live : live.filter((o) => o.status === f)).slice(0, 300)
-  const flow: Order['status'][] = ['waiting', 'picking', 'packed', 'backorder']
+  const [f, setF] = useState<Phase | 'all'>('all')
+  const [no, setNo] = useState('')
+  const [car, setCar] = useState('')
+  const [due, setDue] = useState('')
+  const [sel, setSel] = useState<string | null>(null)
+  const today = Math.floor(g.time / 86400)
+  const jobs = jobsByOrder(g)
+  const all = g.orders
+    .filter((o) => (!client || o.customerId === client) && (o.status !== 'shipped' || Math.floor(o.shippedT! / 86400) === today))
+    .map((o) => ({ o, p: phaseOf(o, jobs.get(o.id), true) }))
+  const count = (k: Phase) => all.reduce((n, x) => n + (x.p === k ? 1 : 0), 0)
+  // 「すべて」では、出荷が終わった物は後ろに回す
+  const hit = all
+    .filter(({ o, p }) => (f === 'all' || p === f) && (!no || orderNo(o.id).toUpperCase().includes(no.trim().toUpperCase())) && (!car || carrierOf(o).id === car) && (!due || (due === 'late' ? o.dueDay < today && p !== 'shipped' : o.dueDay === today)))
+    .sort((x, y) => Number(x.p === 'shipped') - Number(y.p === 'shipped'))
+  const rows = hit.slice(0, 1000)
+  const list = rows.map((x) => x.o)
+  const cur = sel ? g.orders.find((o) => o.id === sel) : undefined
+  const off = g.staff.every((w) => w.firedT !== null || w.state === 'off')
+  const chip = (k: Phase) => (
+    <button key={k} onClick={() => setF(f === k ? 'all' : k)} title={PHASE[k].hint} className={`min-w-[74px] border px-1.5 py-1 text-center ${f === k ? 'border-[#1f3a5f] bg-[#1f3a5f] text-white' : `border-slate-300 ${count(k) ? PHASE[k].color : 'bg-white text-slate-400'}`}`}>
+      <div className="num text-base font-black leading-none">{count(k).toLocaleString()}</div>
+      <div className="mt-0.5 text-[10px]">
+        {PHASE[k].icon} {PHASE[k].short}
+      </div>
+    </button>
+  )
   return (
-    <div className="space-y-3">
-      <div className="flex items-center gap-2 text-xs">
-        <button onClick={() => setF('all')} className={`rounded px-2 py-1 ${f === 'all' ? 'bg-[#1f3a5f] text-white' : 'bg-white ring-1 ring-slate-300'}`}>
-          すべて {live.length}
-        </button>
-        {flow.map((k, i) => (
-          <span key={k} className="flex items-center gap-2">
-            {i > 0 && i < 3 && <span className="text-slate-400">→</span>}
-            <button onClick={() => setF(k)} className={`rounded px-2 py-1 ${f === k ? 'bg-[#1f3a5f] text-white' : `${STATUS[k].color}`}`}>
-              {STATUS[k].label} {live.filter((o) => o.status === k).length}
-            </button>
+    <div className="space-y-2">
+      <Cond count={hit.length > 1000 ? `該当 ${hit.length.toLocaleString()} 件（先頭の 1,000 件を表示。条件で絞ってください）` : `該当 ${hit.length} 件`}>
+        <label>注文番号 <input value={no} onChange={(e) => setNo(e.target.value)} className="w-32 border border-slate-400 bg-[#fffde9] px-1 font-mono" /></label>
+        <label>締め <select value={due} onChange={(e) => setDue(e.target.value)} className="border border-slate-400"><option value="">すべて</option><option value="today">今日</option><option value="late">過ぎている</option></select></label>
+        <label>運送会社 <select value={car} onChange={(e) => setCar(e.target.value)} className="border border-slate-400"><option value="">すべて</option><option value="koguma">こぐま便</option><option value="hayate">ハヤテ運輸</option></select></label>
+        <button onClick={() => { setNo(''); setDue(''); setCar(''); setF('all') }} className="border border-slate-400 bg-slate-100 px-2">条件クリア</button>
+      </Cond>
+      <div className="flex flex-wrap items-stretch gap-1 text-xs">
+        {FLOW.map((k, i) => (
+          <span key={k} className="flex items-center gap-1">
+            {i > 0 && <span className="text-slate-400">›</span>}
+            {chip(k)}
           </span>
         ))}
-        <span className="text-slate-400">→</span>
-        <button onClick={() => open('trace')} className="rounded bg-green-100 px-2 py-1 text-green-800">
-          出荷済 {(g.shipped ?? []).length}（追跡へ）
-        </button>
+        <span className="mx-1 border-l border-slate-400" />
+        {STUCK.map(chip)}
       </div>
+      <p className="text-[11px] text-slate-600">
+        {f === 'all' ? '左から右へ流れます。線の右は、流れから外れて止まっている注文です。押すと絞り込めます。行を押すと、今どこ・なぜ・次は何かが出ます。' : `${PHASE[f].label}：${PHASE[f].hint}`}
+        {off && <b className="ml-1 text-amber-700">今は誰も出勤していないので、「引当済〜出荷場へ」はふつう 0 件です。平日の昼に見ると動いています。</b>}
+        {g.company.wms !== 'active' && <b className="ml-1 text-amber-700">WMS がないので、引当した後の細かい工程は事務所から見えません（現場に聞くしかない）。</b>}
+      </p>
+      <div className={cur ? 'grid grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] gap-3' : ''}>
       <Table
         head={['注文番号', '荷主', '受注', '締め', '行', '個数', '状態', '運送会社', '追跡番号', ...(canEdit ? ['操作'] : [])]}
-        rows={list.map((o) => [
+        rows={rows.map(({ o, p }) => [
           <b className="font-mono">{orderNo(o.id)}</b>,
           custName(g, o.customerId),
           `${fmtDate(o.receivedT)} ${fmtTime(o.receivedT)}`,
           fmtDate(o.dueDay * 86400),
           o.lines.length,
           o.lines.reduce((a, l) => a + l.qty, 0),
-          <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${o.stop ? 'bg-slate-300 text-slate-700' : o.hold ? 'bg-rose-100 text-rose-700' : STATUS[o.status].color}`}>
-            {o.stop ? '取消（作業中止）' : o.hold ? '送り状エラー' : STATUS[o.status].label}
+          <span className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-bold ${PHASE[p].color}`}>
+            {PHASE[p].label}
           </span>,
           carrierOf(o).short,
           o.tracking ? <span className="font-mono">{fmtTracking(o.tracking)}</span> : '−',
           ...(canEdit
             ? [
                 <span className="flex gap-1" onClick={(e) => e.stopPropagation()}>
-                  {!o.stop && (
+                  {!o.stop && o.status !== 'shipped' && (
                     <button className="rounded bg-white px-1.5 text-[10px] ring-1 ring-slate-400 hover:bg-rose-50" title="出荷を取り消す（状態によって、取り消すだけ／梱包台で止める／箱を開けて棚に戻す）" onClick={() => run({ type: 'cancelOrder', orderId: o.id }, `${orderNo(o.id)} の取消を指示しました`)}>
                       取消
                     </button>
@@ -584,8 +687,21 @@ function Outbound({ g, client }: { g: GameState; client: string | null }) {
               ]
             : []),
         ])}
-        onRow={(i) => open('trace', list[i].id)}
+        onRow={(i) => setSel(list[i].id)}
+        active={cur ? list.indexOf(cur) : undefined}
       />
+      {cur && (
+        <div className="min-w-0 border border-slate-400 bg-[#f7f9fc] p-2">
+          <div className="mb-2 flex items-center gap-2 text-xs">
+            <b className="font-mono text-sm">{orderNo(cur.id)}</b>
+            <span className="truncate text-slate-500">{custName(g, cur.customerId)}</span>
+            <button onClick={() => open('trace', cur.id)} className="ml-auto shrink-0 border border-slate-400 bg-white px-2 hover:bg-sky-50">これまでの道のり</button>
+            <button onClick={() => setSel(null)} className="shrink-0 border border-slate-400 bg-white px-2 hover:bg-sky-50">閉じる</button>
+          </div>
+          <OrderFlow g={g} o={cur} office />
+        </div>
+      )}
+      </div>
     </div>
   )
 }
@@ -602,7 +718,7 @@ function Work({ g, sel }: { g: GameState; sel?: string }) {
     <div className="grid grid-cols-[1.3fr_1fr] gap-4">
       <Table
         head={['作業員', '端末', '状態', '今していること']}
-        rows={staff.map((x) => [x.name, x.scanner ? '📟 ハンディ' : '📄 紙', { off: '退勤', idle: '待機', busy: '作業中', lunch: '休憩', sales: '外出', away: '移動' }[x.state], <span className="text-slate-600">{x.doing}</span>])}
+        rows={staff.map((x) => [x.name, `${DEVICE[deviceOf(g, x)].icon} ${DEVICE[deviceOf(g, x)].label}`, { off: '退勤', idle: '待機', busy: '作業中', lunch: '休憩', sales: '外出', away: '移動' }[x.state], <span className="text-slate-600">{x.doing}</span>])}
         onRow={(i) => open('work', staff[i].id)}
         active={w ? staff.indexOf(w) : undefined}
       />
@@ -854,6 +970,11 @@ function Trace({ g, sel, xray, client }: { g: GameState; sel?: string; xray: boo
               <Barcode kind="code128" value={tracking ?? trackingNo({ id: cur.id, b2b: (cur.rec ?? cur.o)!.b2b })} height={34} module={1.2} />
             </div>
           </div>
+          {cur.o && (
+            <div className="rounded-lg bg-white p-3 ring-1 ring-slate-300">
+              <OrderFlow g={g} o={cur.o} office />
+            </div>
+          )}
           <div className="rounded-lg bg-white p-3 ring-1 ring-slate-300">
             <b className="text-sm">道のり</b>
             <ol className="relative mt-2 border-l-2 border-sky-200 pl-4">

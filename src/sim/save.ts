@@ -8,10 +8,13 @@ import { emptyFunding } from './funding'
 import type { GameState, WmsModuleId } from './types'
 import { emptyWms } from './wms'
 import { emptyCareer, rankRevenue } from './career'
-import { TEMPLATES } from './customers'
+import { TEMPLATES, dropWrongExpiry } from './customers'
+import { notify } from './notify'
+import { reshape } from './warehouse'
 
 export function serialize(s: GameState): string {
-  return JSON.stringify(s)
+  // 出荷済みの注文の道のりは s.shipped にもある。両方を保存するとセーブの半分がこれになり、クラウドの上限を超える
+  return JSON.stringify({ ...s, orders: s.orders.map((o) => (o.status === 'shipped' && o.trail ? { ...o, trail: undefined } : o)) })
 }
 
 export function deserialize(text: string): GameState {
@@ -28,6 +31,8 @@ export function deserialize(text: string): GameState {
     throw new Error('このセーブデータは新しい版のゲームで作られています')
   }
   migrate(s)
+  dropWrongExpiry(s)
+  if (reshape(s)) notify(s, '倉庫を、横長から奥行きのある形に引っ越しました。ラック・在庫・棚番・家賃はそのままです', 'good')
   return s
 }
 

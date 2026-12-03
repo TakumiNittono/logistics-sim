@@ -151,8 +151,8 @@ export function advise(s: GameState, cashNow: number): Advice[] {
     if (last?.billingLeak && last.billingLeak > MOD.billing.monthly) suggest('billing', `先月の請求漏れ（あとで分かった分）は ${yen(last.billingLeak)}。月額より大きい`)
     if (lk && lk.ordersShipped > 400) suggest('shipLabel', `先月の出荷 ${lk.ordersShipped}件 × 送り状の手書き 30秒 ＝ 約${Math.round((lk.ordersShipped * 30) / 3600)}時間`)
     const scanMods = MODULE_IDS.filter((id) => subscribed(s, id) && MOD[id].scan)
-    if (scanMods.length > 0 && s.company.handhelds < Math.min(workers, s.tables.length + 2))
-      add({ id: 'handhelds', tone: 'tip', title: 'ハンディ端末が足りない', body: `バーコードの機能は端末を持つ人にしか効きません。働く人 ${workers}人に対して端末 ${s.company.handhelds}台。`, panel: 'wms' })
+    if (scanMods.length > 0 && s.company.handhelds < workers)
+      add({ id: 'handhelds', tone: 'tip', title: 'ハンディ端末が足りない', body: `バーコードの機能は端末を持つ人にしか効きません。働く人 ${workers}人に対して端末 ${s.company.handhelds}台。全部使用中の時は、あぶれた人が紙のリストで作業します。`, panel: 'wms' })
     // 元が取れていない機能
     if (last?.wmsEffect) {
       for (const id of MODULE_IDS) {

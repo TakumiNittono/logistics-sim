@@ -513,7 +513,7 @@ export function CompareTable({ cmp }: { cmp: ReturnType<typeof wmsCompare> }) {
 }
 
 function Overlay({ children }: { children: React.ReactNode }) {
-  return <div className="pointer-events-auto absolute inset-0 z-40 flex items-center justify-center bg-slate-900/40 backdrop-blur-sm">{children}</div>
+  return <div className="pointer-events-auto absolute inset-0 z-40 flex items-center justify-center bg-slate-900/40 modal-back">{children}</div>
 }
 
 const MENU: { id: Exclude<Panel, null>; label: string; icon: string }[] = [

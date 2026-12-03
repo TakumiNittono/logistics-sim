@@ -1,11 +1,13 @@
 /** docs/08：時代と技術・奥の 2 列目・現場の声とやる気・運送会社のトラック・v3 → v4 の古いセーブ */
 import { describe, expect, it } from 'vitest'
-import { dispatch, SAVE_VERSION } from '../src/sim/engine'
+import { advanceTo, dispatch, SAVE_VERSION } from '../src/sim/engine'
+import { buildLayout, rebuildLayout, route, rowsOf } from '../src/sim/warehouse'
 import { deserialize, serialize } from '../src/sim/save'
 import type { GameState } from '../src/sim/types'
 import { ERAS, eraOf, hasTech } from '../src/sim/tech'
 import { cash, post } from '../src/sim/ledger'
 import { pickupArrive } from '../src/sim/flow'
+import { TEMPLATES, makeProspect, noExpiry } from '../src/sim/customers'
 import { compact } from '../src/sim/compact'
 import { newCompany, playDays } from './bot'
 import { violations } from './invariants'
@@ -79,7 +81,7 @@ describe('技術', () => {
   })
 })
 
-describe('奥の 2 列目', () => {
+describe('奥の列', () => {
   it('奥に増築すると B の置き場ができ、奥の棚は z がマイナスで、遊んでも決まりが破れない', () => {
     const s = fresh()
     const r = dispatch(s, { type: 'expandBack' })
@@ -90,7 +92,6 @@ describe('奥の 2 列目', () => {
     expect(s.layout.back).toBeLessThan(0)
     const b = s.layout.rackSpots.find((x) => x.id === 'B1')!
     expect(b.pos.z).toBeLessThan(0)
-    expect(dispatch(s, { type: 'expandBack' }).ok).toBe(false)
     const p = dispatch(s, { type: 'placeRack', spotId: 'B1' })
     if (p.ok) {
       const rack = s.racks[s.racks.length - 1]
@@ -163,5 +164,80 @@ describe('永遠に遊べる（セーブが育ちすぎない）', () => {
     for (const id of c.skuIds) expect(used.has(id) || s.orders.some((o) => o.lines.some((l) => l.skuId === id)) || s.staging.some((l) => l.skuId === id) || s.inbounds.some((ib) => ib.lines.some((l) => l.skuId === id))).toBe(true)
     for (const id of c.skuIds) expect(s.skus[id]).toBeTruthy()
     expect(violations(s)).toEqual([])
+  })
+})
+
+describe('横に長すぎる倉庫の引っ越し（ADR-0050）', () => {
+  it('ラック・在庫・棚番はそのまま、幅 56m までの形になり、その後も遊べて、保存し直しても変わらない', () => {
+    const s = fresh()
+    // 前の版の、横に長い倉庫（104m）にする：今のラックを端から端まで離して置き直す（在庫はそのまま）
+    const n0 = s.racks.length
+    s.layout = { ...buildLayout(24), width: 104, rackSpots: Array.from({ length: 48 }, (_, i) => ({ id: `R${i + 1}`, pos: { x: 5 + 2 * i, z: 3.4 }, used: false })), tableSpots: [...s.layout.tableSpots, { id: 'T99', pos: { x: 89, z: 10.6 }, used: true }] }
+    s.racks.forEach((r, i) => {
+      const sp = s.layout.rackSpots[47 - i * 2]
+      for (const id of r.slotIds) s.slots[id].access = { x: sp.pos.x + 1, z: s.slots[id].access.z - r.pos.z + sp.pos.z }
+      Object.assign(r, { spotId: sp.id, pos: { ...sp.pos } })
+      sp.used = true
+    })
+    s.tables.push({ id: 'tX', spotId: 'T99', pos: { x: 89, z: 10.6 }, busyBy: null })
+    const ids = Object.keys(s.slots)
+    const b = deserialize(serialize(s))
+    expect(b.layout.width).toBe(56)
+    expect(Object.keys(b.slots)).toEqual(ids)
+    expect(b.racks.map((r) => r.code)).toEqual(s.racks.map((r) => r.code))
+    const at = b.racks.map((r) => `${r.pos.x},${r.pos.z}`)
+    expect(new Set(at).size).toBe(n0)
+    for (const r of b.racks) {
+      expect(r.pos.x).toBeLessThan(56)
+      expect(b.layout.rackSpots.find((x) => x.id === r.spotId)).toMatchObject({ used: true, pos: r.pos })
+      for (const id of r.slotIds) expect(b.slots[id].access.x).toBeCloseTo(r.pos.x + 1)
+    }
+    for (const t of b.tables) expect(b.layout.tableSpots.find((x) => x.id === t.spotId)).toMatchObject({ used: true, pos: t.pos })
+    expect(deserialize(serialize(b)).layout).toEqual(b.layout)
+    // その後の増築：今のラックの場所は変わらず、番号も重ならない
+    const l = rebuildLayout(b.layout, 56, rowsOf(b.layout) + 1, 2)
+    expect(l.rackSpots.length).toBe(b.layout.rackSpots.length + 24)
+    expect(new Set(l.rackSpots.map((x) => x.id)).size).toBe(l.rackSpots.length)
+    for (const r of b.racks) expect(l.rackSpots.find((x) => x.id === r.spotId)).toMatchObject({ used: true, pos: r.pos })
+    advanceTo(b, b.time + 5 * 86400)
+    expect(violations(b)).toEqual([])
+  })
+})
+
+describe('通路', () => {
+  it('奥の列どうしは、近い横の通路を通る（大通路まで戻らない）。梱包台からは大通路を通る', () => {
+    expect(route({ x: 6, z: -9 }, { x: 16, z: -8 }).some((p) => p.z === 7.4)).toBe(false)
+    expect(route({ x: 15, z: 9.8 }, { x: 16, z: -8 }).some((p) => p.z === 7.4)).toBe(true)
+  })
+})
+
+describe('期限のない商品（ADR-0055）', () => {
+  it('新しく来る荷主の商品も、期限は食品・化粧品などだけに付く', () => {
+    const s = newCompany(3)
+    const mixed = TEMPLATES.filter((x) => x.key === 'global' || x.key === 'cosme')
+    const keep = TEMPLATES.splice(0, TEMPLATES.length, ...mixed.map((x) => ({ ...x, minStage: 0, minRank: 0 })))
+    try {
+      for (let i = 0; i < 6; i++) makeProspect(s)
+    } finally {
+      TEMPLATES.splice(0, TEMPLATES.length, ...keep)
+    }
+    const made = Object.values(s.skus)
+    expect(made.some((k) => k.name.startsWith('包丁'))).toBe(true)
+    for (const k of made) expect([k.name, !!k.shelfDays]).toEqual([k.name, !noExpiry(k.name)])
+  })
+  it('前のセーブで包丁に付いていた期限は、開いた時に外れる。食品の期限は残る', () => {
+    const s = fresh()
+    const racked = Object.values(s.slots).filter((x) => x.skuId && x.actual > 0)
+    const a = racked[0]
+    const b = racked.find((x) => x.skuId !== a.skuId)!
+    for (const [sl, name] of [[a, '包丁 2'], [b, '抹茶 3']] as const) {
+      Object.assign(s.skus[sl.skuId!], { name, shelfDays: 300 })
+      Object.assign(sl, { exp: 900, expQty: sl.actual })
+    }
+    const r = deserialize(serialize(s))
+    expect(r.skus[a.skuId!].shelfDays).toBeUndefined()
+    expect(r.slots[a.id].exp).toBeNull()
+    expect(r.skus[b.skuId!].shelfDays).toBe(300)
+    expect(r.slots[b.id].exp).toBe(900)
   })
 })

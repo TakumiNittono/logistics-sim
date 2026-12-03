@@ -1,4 +1,5 @@
 /** 下のメニューから開くパネル：営業・建設設備・人材・システム（財務は Finance.tsx） */
+import { MAX_WIDTH, rowsOf } from '../sim/warehouse'
 import { useRef, useState, type ReactNode } from 'react'
 import { maxExpansions, maxStaff } from '../sim/career'
 import { CARDS } from '../content/cards'
@@ -291,26 +292,22 @@ function BuildPanel() {
         <Item
           title="隣の区画を借り増し"
           price={config.expansion.deposit}
-          desc={`ラック +8台・梱包台 +2台の場所が増える。家賃が月 +${yen(config.expansion.rent)}。あと${config.expansion.max - g.company.expansions}回。`}
+          desc={`ラック 8台分・梱包台 2台分の場所が増える（横幅は ${MAX_WIDTH}m まで）。家賃が月 +${yen(config.expansion.rent)}。借り増しは奥と合わせて、あと ${Math.max(0, maxExpansions(g) - g.company.expansions)} 回。`}
           note={<>お金は<Term k="敷金" />（資産）</>}
         >
-          <Btn small disabled={g.company.expansions >= maxExpansions(g)} onClick={() => command({ type: 'expand' }).ok && say('隣の区画を借りました')}>
+          <Btn small disabled={g.company.expansions >= maxExpansions(g) || g.layout.width + config.expansion.width > MAX_WIDTH} onClick={() => command({ type: 'expand' }).ok && say('隣の区画を借りました')}>
             借りる
           </Btn>
         </Item>
         <Item
-          title="奥に増築（ラックの 2 列目）"
+          title={`奥に増築（ラックの ${rowsOf(g.layout) + 1} 列目）`}
           price={config.expansion.deposit}
-          desc={`横ではなく奥に広げる。今の縦の通路の先にラックをもう 1 列置ける（ラック ${g.layout.rackSpots.filter((x) => x.id.startsWith('R')).length}台分）。奥は出荷場から遠いので、歩く時間が増える。家賃が月 +${yen(config.expansion.rent)}（借り増し 1 回分として数える）。第2部から。`}
+          desc={`横ではなく奥に広げる。ラックをもう 1 列（${Math.floor((g.layout.width - 8) / 2)}台分）と梱包台 2台分。列の間に横の通路ができる。奥は出荷場から遠いので、歩く時間が増える。家賃が月 +${yen(config.expansion.rent)}（借り増し 1 回分）。今は ${rowsOf(g.layout)} 列。`}
           note={<>よく出る物は手前・あまり出ない物は奥（<Term k="ロケーション" />の考え方）</>}
         >
-          {(g.layout.back ?? 0) < 0 ? (
-            <span className="text-sm font-bold text-emerald-700">増築済み</span>
-          ) : (
-            <Btn small disabled={!g.career.part2 || g.company.expansions >= maxExpansions(g)} onClick={() => command({ type: 'expandBack' }).ok && say('奥に増築しました。建設 → ラックで奥の場所に置けます')}>
-              増築する
-            </Btn>
-          )}
+          <Btn small disabled={g.company.expansions >= maxExpansions(g)} onClick={() => command({ type: 'expandBack' }).ok && say('奥に増築しました。ラックで奥の場所に置けます')}>
+            増築する
+          </Btn>
         </Item>
         <Item title={E.labels.name} price={E.labels.price} desc="全部の棚に「A-3-2」のような番号を貼る。どこに何があるか記録でき、探す時間が大きく減る。貼る作業に時間がかかる。" note={<><Term k="ロケーション" />管理</>}>
           {g.company.labelsDone ? (

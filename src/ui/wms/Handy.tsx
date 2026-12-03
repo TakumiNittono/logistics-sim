@@ -2,11 +2,12 @@
  * ハンディ端末の画面（docs/08 §7.2）。作業員の「今の手順」から、端末に出ているはずの指示を作る。
  * ハンディを持っていない人は、紙のリストを見ている様子を出す。
  */
+import { orderById } from '../../sim/warehouse'
 import { fmtTime } from '../../sim/calendar'
 import { asnNo, itfOf, janOf, locCode, orderNo } from '../../sim/codes'
 import type { GameState, Step, Tx, Worker } from '../../sim/types'
 import { Barcode } from '../Barcode'
-import { scanWord } from '../../sim/trace'
+import { deviceOf, scanWord } from '../../sim/trace'
 
 export type HandyView = {
   title: string
@@ -43,17 +44,26 @@ export function handyView(s: GameState, w: Worker): HandyView {
       const sku = lot ? s.skus[lot.skuId] : null
       if (!lot || !sku) return { title: '入荷検品', lines: [], prompt: '' }
       const ret = lot.ret
+      // 読む前：端末は「何を読むか」だけ。読むと、番号でマスタと入荷予定を引いて、商品名と予定数が出る
+      const read = st.kind === 'inspect'
+      const line = s.inbounds.find((i) => i.id === lot.inboundId)?.lines.find((l) => l.skuId === lot.skuId)
       return {
         title: ret ? '返品検品' : '入荷検品',
         lines: [
           { k: ret ? '返品' : '入荷予定', v: ret ? '元の注文を照会' : asnNo(lot.inboundId) },
-          { k: '商品', v: sku.name },
-          { k: 'JAN', v: janOf(sku.id) },
-          { k: '予定', v: `${lot.cases}箱（入数 ${sku.unitsPerCase}）`, big: true },
+          ...(read
+            ? [
+                { k: '読んだ番号', v: janOf(sku.id) },
+                { k: '商品（マスタ）', v: sku.name, big: true },
+                { k: '入数（マスタ）', v: `${sku.unitsPerCase}個` },
+                ...(ret ? [] : [{ k: '予定（ASN）', v: `${line?.cases ?? lot.cases}箱・${line?.declared ?? ''}個` }]),
+                { k: 'この山', v: `${lot.cases}箱`, big: true },
+              ]
+            : [{ k: '商品', v: '（まだ読んでいません）' }]),
         ],
-        scan: st.kind === 'inspect' ? { kind: 'itf14', value: itfOf(sku.id), label: 'ケースのバーコード' } : undefined,
-        prompt: st.kind === 'walk' ? '入荷場へ移動してください' : 'ケースのバーコードをスキャンしてください',
-        progress: st.kind === 'inspect' ? `検品中… ${fmtTime(w.stepEndT)} 完了予定` : undefined,
+        scan: st.kind === 'walk' ? { kind: 'itf14', value: itfOf(sku.id), label: 'ケースのバーコード' } : undefined,
+        prompt: read ? '数を数えて入力してください' : '入荷場でケースのバーコードをスキャン',
+        progress: read ? `検品中… ${fmtTime(w.stepEndT)} 完了予定` : undefined,
       }
     }
     case 'putaway': {
@@ -71,9 +81,9 @@ export function handyView(s: GameState, w: Worker): HandyView {
       }
     }
     case 'pickpack': {
-      const orders = (task.orderIds ?? []).map((id) => s.orders.find((o) => o.id === id)).filter(Boolean)
+      const orders = (task.orderIds ?? []).map((id) => orderById(s, id)).filter(Boolean)
       if (st.kind === 'pack' || st.kind === 'claim' || st.kind === 'wait' || st.kind === 'drop' || (st.kind === 'walk' && pickDone === picks.length)) {
-        const o = s.orders.find((x) => x.id === (st.orderId ?? task.orderIds?.[0]))
+        const o = orderById(s, (st.orderId ?? task.orderIds?.[0]))
         return {
           title: '出荷検品・梱包',
           lines: [
@@ -116,10 +126,21 @@ export function handyView(s: GameState, w: Worker): HandyView {
 
 export function Handy({ s, w, last }: { s: GameState; w: Worker; last?: Tx }) {
   const v = handyView(s, w)
+  const dev = deviceOf(s, w)
+  if (dev === 'dock') {
+    return (
+      <div className="rounded-xl bg-slate-100 p-3 text-xs ring-1 ring-slate-300">
+        <div className="mb-1 font-bold text-slate-700">🔌 ハンディは充電台にあります</div>
+        <div className="text-slate-600">
+          {v.title === 'メニュー' ? '待機中' : v.prompt}。会社のハンディは {s.company.handhelds} 台で、みんなで使います。作業を始める時に 1 台持ち、終わると充電台に戻します。
+        </div>
+      </div>
+    )
+  }
   if (!w.scanner) {
     return (
       <div className="rounded-xl bg-amber-50 p-3 text-xs ring-1 ring-amber-200">
-        <div className="mb-1 font-bold text-amber-800">📄 ハンディなし（紙のリストで作業）</div>
+        <div className="mb-1 font-bold text-amber-800">{dev === 'list' ? `📄 ハンディが足りない（${s.company.handhelds} 台が全部使用中）→ WMS が印刷したリストで作業` : '📄 WMS なし（紙のリストで作業）'}</div>
         <div className="font-mono leading-relaxed text-slate-700">
           <div>■ {v.title}</div>
           {v.lines.map((l) => (

@@ -3,6 +3,7 @@
  * ロケーション一覧・ピッキングリスト・送り状と出荷確定・商品マスタ・荷主マスタ・ユーザーと権限。
  * どれも sim の状態を読むだけ（書き換えない）。
  */
+import { DEVICE, deviceOf } from '../../sim/trace'
 import { useState } from 'react'
 import { fmtDate, fmtTime } from '../../sim/calendar'
 import { carrierOf, fmtTracking, itfOf, janOf, locCode, orderNo, trackingNo } from '../../sim/codes'
@@ -10,7 +11,7 @@ import type { GameState, Order } from '../../sim/types'
 import { has } from '../../sim/wms'
 import { useGame } from '../../game/store'
 import { Barcode } from '../Barcode'
-import { Table } from './WmsScreen'
+import { Table } from './Grid'
 import { ACCESS, ALL_ITEMS, ROLE } from './roles'
 
 const custName = (g: GameState, id: string) => g.customers.find((c) => c.id === id)?.name ?? id
@@ -18,7 +19,7 @@ const custName = (g: GameState, id: string) => g.customers.find((c) => c.id === 
 /** 検索条件の枠（業務システムの上の部分） */
 export function Cond({ children, count }: { children: React.ReactNode; count?: string }) {
   return (
-    <div className="mb-2 flex flex-wrap items-center gap-3 rounded border border-slate-300 bg-white px-3 py-2 text-xs">
+    <div className="mb-2 flex flex-wrap items-center gap-3 border border-slate-400 bg-[#f7f9fc] px-3 py-1.5 text-xs">
       <b className="text-[11px] text-slate-500">検索条件</b>
       {children}
       {count && <span className="ml-auto text-slate-500">{count}</span>}
@@ -63,7 +64,7 @@ export function Locations({ g, xray, client }: { g: GameState; xray: boolean; cl
       {!known && <p className="mb-2 rounded bg-amber-50 p-2 text-xs text-amber-800">棚番号ラベルがまだないので、ロケーションは「台帳の上だけ」の番号です。現場の人は棚を番号で呼べません。</p>}
       <Table
         head={['ロケーション', 'ゾーン', '段', '状態', '荷主', '商品', '帳簿数', '容量', '入庫予定', '出庫予定', ...(xray ? ['実物（裏側）'] : [])]}
-        rows={list.slice(0, 400).map((s) => {
+        rows={list.map((s) => {
           const id = s.bookSkuId ?? s.skuId
           const sku = id ? g.skus[id] : null
           const st = s.book > 0 ? (sku && s.book >= sku.unitsPerSlot ? '満杯' : '使用中') : s.incoming > 0 ? '入庫予定' : '空き'
@@ -183,7 +184,7 @@ export function Shipping({ g, sel, client }: { g: GameState; sel?: string; clien
   return (
     <div className="grid grid-cols-[1fr_340px] gap-4">
       <div>
-        <Cond count={`集荷待ち ${packed.length} 件・本日出荷確定 ${shipped.length} 件`}>
+        <Cond count={`集荷待ち ${packed.length} 件・本日出荷確定 ${g.orders.filter((o) => o.status === 'shipped' && Math.floor(o.shippedT! / 86400) === today && (!client || o.customerId === client)).length} 件（一覧は控えのある最近の分）`}>
           <span>出荷日：{fmtDate(g.time)}</span>
           <span>送り状：{auto ? 'WMS から自動発行（ラベルプリンター）' : '手書き・運送会社の伝票'}</span>
         </Cond>
@@ -312,7 +313,7 @@ export function Users({ g }: { g: GameState }) {
     ['admin', '社長', ROLE.owner.name, 'PC・すべて'],
     ['office01', '事務所', ROLE.office.name, 'PC'],
     ['leader01', '現場', ROLE.leader.name, 'PC・ハンディ'],
-    ...staff.map((w): [string, string, string, string] => [`HT-${w.id.replace(/\D/g, '').padStart(3, '0')}`, w.name, ROLE.worker.name, w.scanner ? 'ハンディ' : '（端末なし・紙）']),
+    ...staff.map((w): [string, string, string, string] => [`HT-${w.id.replace(/\D/g, '').padStart(3, '0')}`, w.name, ROLE.worker.name, DEVICE[deviceOf(g, w)].label]),
     ...clients.map((c): [string, string, string, string] => [`cl-${c.id}`, c.name, ROLE.client.name, '荷主ポータル（Web）']),
     ['api-carrier', 'こぐま便・ハヤテ運輸', ROLE.carrier.name, 'データ連携（API）'],
   ]

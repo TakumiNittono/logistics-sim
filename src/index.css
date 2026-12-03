@@ -7,7 +7,7 @@
 html, body, #root { height: 100%; margin: 0; }
 body { background: #eaf2f6; color: #1e293b; -webkit-font-smoothing: antialiased; overflow: hidden; }
 .num { font-variant-numeric: tabular-nums; }
-.glass { background: rgba(255,255,255,0.86); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+.glass { background: rgba(255,255,255,0.95); }
 .term { border-bottom: 1px dotted currentColor; cursor: help; }
 @keyframes rise { from { transform: translateY(8px); opacity: 0 } to { transform: none; opacity: 1 } }
 .rise { animation: rise .25s ease-out; }

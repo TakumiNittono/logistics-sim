@@ -5,7 +5,7 @@
 import { create } from 'zustand'
 import { useGame } from '../game/store'
 import type { Tx } from '../sim/types'
-import { scanWord } from '../sim/trace'
+import { DEVICE, deviceOf, scanWord } from '../sim/trace'
 
 type TagPos = { id: string; kind: 'worker' | 'truck'; x: number; y: number }
 export const tagStore = create<{ pos: TagPos[] }>(() => ({ pos: [] }))
@@ -50,7 +50,7 @@ export function SceneTags() {
             className={`pointer-events-auto absolute z-0 max-w-[190px] -translate-x-1/2 -translate-y-full rounded-lg px-2 py-1 text-left text-[10px] leading-tight shadow ${hot ? 'bg-amber-300 text-amber-950 ring-2 ring-amber-500' : selId === p.id ? 'bg-sky-600 text-white' : 'bg-white/95 text-slate-800 ring-1 ring-slate-300'}`}
           >
             <b>
-              {w.scanner ? '📟' : '📄'} {w.name}
+              {DEVICE[deviceOf(g, w)].icon} {w.name}
             </b>
             <div className="truncate">{w.state === 'busy' ? w.doing : { idle: '待機中', lunch: '休憩中', away: '移動中', off: '', sales: '外出中', busy: '' }[w.state]}</div>
             {fresh && last && (

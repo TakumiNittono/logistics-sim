@@ -36,7 +36,12 @@ export function record(s: GameState, customerId: string, kind: WorkRecord['kind'
     }
   }
   const day = dayIndex(s.time)
-  const r = s.workRecords.find((x) => !x.posted && x.customerId === customerId && x.kind === kind && x.day === day)
+  // 今日の行は後ろの方にある（同じ荷主・種類・日の未計上の行は 1 つだけ）ので、後ろから探す
+  let r: WorkRecord | undefined
+  for (let i = s.workRecords.length - 1; i >= 0 && !r; i--) {
+    const x = s.workRecords[i]
+    if (!x.posted && x.customerId === customerId && x.kind === kind && x.day === day) r = x
+  }
   if (r) {
     r.qty += qty
     r.amount += amount

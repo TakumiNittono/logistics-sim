@@ -193,8 +193,7 @@ const RULES: Rule[] = [
       const freeSpots = s.layout.rackSpots.filter((x) => !x.used).length
       return clean([
         freeSpots > 0 && `ラックを置く（建設・設備。置ける場所があと ${freeSpots} か所。1 台 16 区画）`,
-        freeSpots === 0 && s.company.expansions < maxExpansions(s) && '隣の区画を借り増す（建設・設備）',
-        freeSpots === 0 && s.career.part2 && !s.layout.back && '奥に増築する（建設・設備：2 列目のラック置き場）',
+        freeSpots === 0 && s.company.expansions < maxExpansions(s) && '隣の区画を借り増す・奥に増築する（建設・設備）',
         freeSpots === 0 && s.company.expansions >= maxExpansions(s) && `借り増しは今のランクで上限（${maxExpansions(s)} 区画）。ランクを上げるか、新しい荷主を断る`,
         '1 つの区画に 1 種類しか置けない。ほとんど空の区画が多いなら、WMS の「ABC 配置」で寄せる',
       ])

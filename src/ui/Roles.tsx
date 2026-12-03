@@ -8,11 +8,12 @@ import { useState } from 'react'
 import { fmtDate, fmtTime } from '../sim/calendar'
 import { CARRIERS, asnNo, carrierOf, fmtTracking, janOf, orderNo } from '../sim/codes'
 import { pickupSec } from '../sim/flow'
-import { scanWord } from '../sim/trace'
+import { DEVICE, deviceOf, scanWord } from '../sim/trace'
 import type { GameState } from '../sim/types'
 import { useGame, type Viewer } from '../game/store'
 import { Handy } from './wms/Handy'
-import { Badge, Table } from './wms/WmsScreen'
+import { Badge } from './wms/WmsScreen'
+import { Table } from './wms/Grid'
 import { ROLE } from './wms/roles'
 import { yen } from './common'
 
@@ -50,7 +51,7 @@ export function ViewerSwitch() {
           <Opt cur={viewer} onPick={pick} v={{ kind: 'leader' }} label={`${ROLE.leader.icon} 現場リーダー`} sub={`${ROLE.leader.sees}。見えない：${ROLE.leader.cannot}`} />
           <div className="mt-1 px-2 text-[11px] font-bold text-slate-500">📟 作業員（ハンディの画面）</div>
           {staff.map((w) => (
-            <Opt cur={viewer} onPick={pick} key={w.id} v={{ kind: 'worker', id: w.id }} label={`${w.scanner ? '📟' : '📄'} ${w.name}`} sub={w.state === 'busy' ? w.doing : { off: '退勤中', idle: '待機中', lunch: '休憩中', sales: '外出中', away: '移動中', busy: '' }[w.state]} />
+            <Opt cur={viewer} onPick={pick} key={w.id} v={{ kind: 'worker', id: w.id }} label={`${DEVICE[deviceOf(g, w)].icon} ${w.name}`} sub={w.state === 'busy' ? w.doing : { off: '退勤中', idle: '待機中', lunch: '休憩中', sales: '外出中', away: '移動中', busy: '' }[w.state]} />
           ))}
           <div className="mt-1 px-2 text-[11px] font-bold text-slate-500">🏢 荷主（荷主ポータル）</div>
           {clients.length === 0 && <div className="px-2 text-xs text-slate-400">契約中の荷主はまだいません</div>}

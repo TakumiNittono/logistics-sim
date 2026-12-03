@@ -147,6 +147,24 @@ export const TEMPLATES: Template[] = [
 /** 名前を使い切ったあとに作る名前の頭（すべて架空） */
 const PREFIX = ['あおば', 'かもめ', 'ひなた', 'みどり', 'そよかぜ', 'つばさ', 'こはる', 'あかね', 'ゆずは', 'しろくま', 'ほしぞら', 'わかば', 'すずらん', 'あさひ', 'はやて', 'もみじ', 'いろは', 'みなも', 'くすのき', 'なごみ']
 
+/** 期限のない商品（同じ荷主の中でも、食品・化粧品だけに期限がある） */
+const NO_EXPIRY = new Set(['包丁', '文具', '手ぬぐい', '漫画', '日用品', '洗剤', 'ティッシュ', '家電小物', '本', 'おもちゃ', '文房具'])
+export const noExpiry = (name: string): boolean => NO_EXPIRY.has(name.replace(/ \d+$/, ''))
+
+/** 前の版のセーブ：期限のないはずの商品（包丁など）に付いていた期限を外す */
+export function dropWrongExpiry(s: GameState): void {
+  const bad = new Set(Object.values(s.skus).filter((k) => k.shelfDays && noExpiry(k.name)).map((k) => k.id))
+  if (bad.size === 0) return
+  for (const id of bad) delete s.skus[id].shelfDays
+  for (const sl of Object.values(s.slots)) if (sl.skuId && bad.has(sl.skuId)) {
+    sl.exp = null
+    sl.expQty = 0
+    sl.exp2 = null
+  }
+  for (const l of s.staging) if (bad.has(l.skuId)) delete l.exp
+  for (const ib of s.inbounds) for (const l of ib.lines) if (bad.has(l.skuId)) delete l.exp
+}
+
 const COLORS = ['#e07a5f', '#3d85c6', '#81b29a', '#f2cc8f', '#9b72cf', '#e6739f', '#5fb3b3', '#d4a373']
 
 function vary(s: GameState, base: number, pct: number): number {
@@ -228,7 +246,7 @@ export function makeProspect(s: GameState, tutorial = false): Customer | null {
       // 売れ筋は一部に集中する（上位 20% で約 6 割）
       weight: Math.round(1000 / Math.pow(i + 1, 0.9)) / 1000,
       color,
-      shelfDays: t.shelfDays,
+      shelfDays: noExpiry(item) ? undefined : t.shelfDays,
     }
     s.skus[sku.id] = sku
     c.skuIds.push(sku.id)

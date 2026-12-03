@@ -42,8 +42,10 @@ export function yymmdd(day: number): string {
   return pad(d.y % 100, 2) + pad(d.m, 2) + pad(d.d, 2)
 }
 
-export function lotNo(inboundId: string): string {
-  return 'L' + pad(num(inboundId), 6)
+/** ロット番号：同じ時に作った物のまとまり。商品ごと・入荷ごとに違う */
+export function lotNo(inboundId: string, skuId: string): string {
+  const k = Number(/(\d+)$/.exec(skuId)?.[1] ?? 0)
+  return 'L' + pad((num(inboundId) * 31 + k * 977) % 1_000_000, 6)
 }
 
 /** GS1-128 の中身（人が読む形）。期限・ロットがない商品は (01) だけ */

@@ -15,6 +15,7 @@
  *
  * WMS が稼働している時だけ起きる（紙の時代は、そもそも止まったことに気づけない）。
  */
+import { orderById } from './warehouse'
 import { DAY, HOUR } from './config'
 import { addBusinessDays, dayIndex, fmtTime, isBusinessDay, nextBusinessDay, secOfDay } from './calendar'
 import { addInbound, changeSatisfaction, weeklyDemand } from './customers'
@@ -283,7 +284,7 @@ export function choicesOf(s: GameState, it: OfficeItem): OfficeChoice[] {
         { id: 'wait', label: '様子を見る（そのうち戻るはず）', desc: '何もしない' },
       ]
     case 'cancelReq': {
-      const o = s.orders.find((x) => x.id === it.orderIds![0])
+      const o = orderById(s, it.orderIds![0])
       const where = !o ? '（もう見つからない）' : o.status === 'waiting' || o.status === 'backorder' ? '（まだ引当前）' : o.status === 'picking' ? '（ピッキング中）' : o.status === 'packed' ? '（梱包済・集荷待ち）' : '（出荷済み）'
       const list = [{ id: 'cancel', label: `WMS で出荷を取り消す ${where}`, desc: o?.status === 'shipped' ? '出荷済みなので、運送会社に配達を止めて返送してもらう（運賃がかかる）' : o?.status === 'picking' ? '梱包台で止めて、取った物を棚に戻す' : o?.status === 'packed' ? '箱を開けて、棚に戻す' : '引当前なので、取り消すだけ' }]
       list.push({ id: 'refuse', label: '「もう作業に入っているので止められない」と返す', desc: 'そのまま出荷する' })
@@ -372,7 +373,7 @@ export function act(s: GameState, id: string, choice: string, by: 'you' | 'auto'
       else wait(s, it, nextBusinessDay(dayIndex(s.time) + 1) * DAY + 9 * HOUR - s.time)
       break
     case 'cancelReq': {
-      const o = s.orders.find((x) => x.id === it.orderIds![0])
+      const o = orderById(s, it.orderIds![0])
       if (choice === 'refuse' || !o) {
         if (o && o.status !== 'shipped') {
           changeSatisfaction(c, -1)
@@ -385,7 +386,7 @@ export function act(s: GameState, id: string, choice: string, by: 'you' | 'auto'
       break
     }
     case 'allocShort': {
-      const orders = it.orderIds!.map((x) => s.orders.find((o) => o.id === x)).filter((o): o is Order => !!o && o.status === 'backorder')
+      const orders = it.orderIds!.map((x) => orderById(s, x)).filter((o): o is Order => !!o && o.status === 'backorder')
       if (choice === 'rush') {
         const lines = rushLines(s, c, orders)
         if (lines.length) {
@@ -417,7 +418,7 @@ export function act(s: GameState, id: string, choice: string, by: 'you' | 'auto'
       }
       break
     case 'labelError': {
-      const o = s.orders.find((x) => x.id === it.orderIds![0])
+      const o = orderById(s, it.orderIds![0])
       if (choice === 'ask') wait(s, it, 45 * 60)
       else {
         if (o) {
@@ -471,7 +472,7 @@ function resolve(s: GameState, it: OfficeItem): void {
       break
     }
     case 'labelError': {
-      const o = s.orders.find((x) => x.id === it.orderIds![0])
+      const o = orderById(s, it.orderIds![0])
       if (o) o.hold = undefined
       const ontime = o && o.status === 'packed' && secOfDay(s.time) < 17 * HOUR && dayIndex(s.time) <= o.dueDay
       finish(s, it, !!ontime, o ? `住所を直して送り状を出しました。${ontime ? '今日の集荷に間に合います' : '今日の集荷には間に合わず、明日出します'}` : '対象の注文が見つかりませんでした')
@@ -489,7 +490,7 @@ function expire(s: GameState, it: OfficeItem): void {
     case 'linkDown': return void late('vendor')
     case 'cancelReq': {
       // 気づいた時には出荷済み → お客さんが受け取らず、戻ってくる
-      const o = s.orders.find((x) => x.id === it.orderIds![0])
+      const o = orderById(s, it.orderIds![0])
       if (o && o.status !== 'shipped') o.refused = true
       else if (o) {
         o.refused = true
@@ -661,7 +662,7 @@ export function orderCount(s: GameState, slotId: string): { ok: boolean; reason?
 
 /** 受注一覧から社長が取消する（取消の依頼が来ていれば、それも済ませる） */
 export function cancelFromList(s: GameState, orderId: string): { ok: boolean; reason?: string; text?: string } {
-  const o = s.orders.find((x) => x.id === orderId)
+  const o = orderById(s, orderId)
   if (!o) return { ok: false, reason: '注文が見つかりません' }
   if (o.status === 'shipped') return { ok: false, reason: '出荷済みです（取消依頼が来ていれば、要対応から返送を頼めます）' }
   if (o.stop) return { ok: false, reason: 'もう取消の指示を出しています' }

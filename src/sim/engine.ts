@@ -23,7 +23,7 @@ import { hireTemp, returnArrive } from './part2'
 import { clockIn, fire, founder, hire, inquiry, leaveAll, lunchEnd, newWorker, salesReturn, shiftEnd, startSales } from './staff'
 import type { Command, GameEvent, GameState } from './types'
 import { buyTech, stopTech } from './tech'
-import { buildLayout, makeRack, rebuildLayout } from './warehouse'
+import { MAX_WIDTH, buildLayout, makeRack, orderById, rebuildLayout, rowsOf } from './warehouse'
 import { buyBoxes, complaint, dispatchWork, onStep, pickup } from './work'
 import { act, cancelFromList, manualImport, markSeen, onOfficeEvent, orderCount, splitOrder } from './office'
 
@@ -288,27 +288,20 @@ function apply(s: GameState, cmd: Command): Result {
       dispatchWork(s)
       return ok
     }
-    case 'expand': {
-      const x = config.expansion
-      if (s.company.expansions >= maxExpansions(s)) return ng(`今の会社のランクでは、これ以上は借りられません（${maxExpansions(s)}区画まで）`)
-      if (!canPay(s, x.deposit)) return ng('現金が足りません')
-      post(s, '隣の区画の敷金・保証金', [['deposit', x.deposit, 0], ['cash', 0, x.deposit]], { cf: 'investing', tag: '敷金' })
-      s.company.expansions++
-      s.layout = rebuildLayout(s.layout, s.layout.width + x.width)
-      notify(s, `隣の区画を借り増ししました（家賃 +${x.rent.toLocaleString()}円/月）`, 'good')
-      cashCheck(s, '借り増し')
-      return ok
-    }
+    case 'expand':
     case 'expandBack': {
       const x = config.expansion
-      if ((s.layout.back ?? 0) < 0) return ng('もう奥に増築しました')
-      if (!s.career.part2) return ng('第2部（終わりのない経営）から増築できます')
+      const back = cmd.type === 'expandBack'
+      if (!back && s.layout.width + x.width > MAX_WIDTH) return ng(`横はもう広げられません（幅 ${MAX_WIDTH}m まで）。奥に増築しましょう`)
       if (s.company.expansions >= maxExpansions(s)) return ng(`今の会社のランクでは、これ以上は借りられません（${maxExpansions(s)}区画まで）`)
       if (!canPay(s, x.deposit)) return ng('現金が足りません')
-      post(s, '奥の区画の敷金・保証金', [['deposit', x.deposit, 0], ['cash', 0, x.deposit]], { cf: 'investing', tag: '敷金' })
+      post(s, `${back ? '奥' : '隣'}の区画の敷金・保証金`, [['deposit', x.deposit, 0], ['cash', 0, x.deposit]], { cf: 'investing', tag: '敷金' })
       s.company.expansions++
-      s.layout = rebuildLayout({ ...s.layout, back: -1 }, s.layout.width)
-      notify(s, `奥に増築しました。ラックの 2 列目（B の場所）が置けます。奥は遠いので、よく出る商品は手前に置くのがコツ（家賃 +${x.rent.toLocaleString()}円/月）`, 'good')
+      s.layout = back ? rebuildLayout(s.layout, s.layout.width, rowsOf(s.layout) + 1, 2) : rebuildLayout(s.layout, s.layout.width + x.width)
+      notify(s, back
+        ? `奥に増築しました。ラックの ${rowsOf(s.layout)} 列目が置けます。奥は遠いので、よく出る商品は手前に置くのがコツ（家賃 +${x.rent.toLocaleString()}円/月）`
+        : `隣の区画を借り増ししました（家賃 +${x.rent.toLocaleString()}円/月）`, 'good')
+      cashCheck(s, back ? '奥に増築' : '借り増し')
       return ok
     }
     case 'goSales': {
@@ -430,7 +423,7 @@ function apply(s: GameState, cmd: Command): Result {
       return r.ok ? ok : ng(r.reason!)
     }
     case 'splitOrder': {
-      const o = s.orders.find((x) => x.id === cmd.orderId)
+      const o = orderById(s, cmd.orderId)
       if (!o || !splitOrder(s, o)) return ng('分けて出せません（欠品中で 2 行以上、かつ先に出せる商品がある注文だけ）')
       dispatchWork(s)
       return ok

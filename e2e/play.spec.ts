@@ -105,6 +105,7 @@ test('会社を設立して、最初の入金まで遊べる', async ({ page }) 
   // 保存 → タイトルへ → 読み込み
   await menu(page, /システム/).click()
   await page.getByRole('button', { name: '保存・読み込み' }).click()
+  await page.getByRole('button', { name: '❚❚' }).click() // 保存してから時刻を読むまでに、時間が進まないように止める
   await page.getByRole('button', { name: 'ここに保存' }).first().click()
   await expect(page.getByText('保存1に保存しました')).toBeVisible() // 保存は IndexedDB への書き込みが終わってから知らせる
   const before = (await game(page)).time

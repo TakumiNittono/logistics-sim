@@ -12,7 +12,7 @@ import { card, notify, once } from './notify'
 import { schedule } from './queue'
 import * as rng from './rng'
 import type { GameState, Order, Slot, PickMethod, StageLot, Step, Task, Vec2, Worker } from './types'
-import { MAIN_AISLE_Z, route, skuCountInWarehouse, slotList, stagingCell, walkSeconds } from './warehouse'
+import { MAIN_AISLE_Z, rowOf, route, skuCountInWarehouse, slotList, stagingCell, walkSeconds, orderById } from './warehouse'
 import { afterTask, clockOut } from './staff'
 import { finishStocktake } from './stocktake'
 import { addEffect, cycleCountRack, has, masterSeconds, onMasterDone, scanOn, W } from './wms'
@@ -398,17 +398,25 @@ function buildSteps(s: GameState, w: Worker, task: Task): Step[] | null {
 }
 
 /** 棚入れできる場所があるか。同じ時刻の中では結果を使い回す（棚がいっぱいの時、人ごと・出来事ごとに全部の区画をなめない） */
-const putMemo = new WeakMap<GameState, { t: number; ok: Map<string, boolean> }>()
+const putMemo = new WeakMap<GameState, { t: number; ok: Map<string, boolean>; bySku: Map<string, Slot[]>; empty: Slot[] }>()
 function canPutaway(s: GameState, lot: StageLot, w: Worker): boolean {
   let m = putMemo.get(s)
-  if (!m || m.t !== s.time) putMemo.set(s, (m = { t: s.time, ok: new Map() }))
+  if (!m || m.t !== s.time) {
+    // 商品ごとの区画と、空の区画を 1 回だけ調べておく（入荷の山ごとに全部の区画をなめない）
+    putMemo.set(s, (m = { t: s.time, ok: new Map(), bySku: new Map(), empty: [] }))
+    for (const x of slotList(s)) {
+      if (x.hold) continue
+      if (x.skuId !== null) (m.bySku.get(x.skuId) ?? m.bySku.set(x.skuId, []).get(x.skuId)!).push(x)
+      else if (x.actual === 0 && x.incoming === 0 && x.book === 0) m.empty.push(x)
+    }
+  }
   const key = `${lot.skuId}|${lot.exp ?? ''}|${Math.min(lot.actual, s.skus[lot.skuId].unitsPerCase)}`
   let ok = m.ok.get(key)
   if (ok === undefined) {
     // 棚入れの手順は「箱ごと」に運ぶので、少なくとも 1 箱（山が 1 箱より小さければ山ごと）入る場所が要る。
     // 1 個分の空きで「入る」と答えると、始めようとして失敗し、その間ほかの仕事も止まっていた
     const need = Math.min(lot.actual, s.skus[lot.skuId].unitsPerCase)
-    ok = findPutawaySlots(s, lot, need, modeOf(s, w)).reduce((a, d) => a + d.room, 0) >= need
+    ok = findPutawaySlots(s, lot, need, modeOf(s, w), m).reduce((a, d) => a + d.room, 0) >= need
     m.ok.set(key, ok)
   }
   return ok
@@ -417,10 +425,9 @@ function canPutaway(s: GameState, lot: StageLot, w: Worker): boolean {
 type Dest = { slot: Slot; room: number }
 
 /** 棚入れ先。同じ商品の区画に空きがあればそこ、なければ空いている区画（帳簿上も空のもの） */
-export function findPutawaySlots(s: GameState, lot: StageLot, qty: number, _m: Mode): Dest[] {
+export function findPutawaySlots(s: GameState, lot: StageLot, qty: number, _m: Mode, pre?: { bySku: Map<string, Slot[]>; empty: Slot[] }): Dest[] {
   const sku = s.skus[lot.skuId]
   // 在庫差異の承認待ちの区画（ロック中）には入れない
-  const slots = slotList(s).filter((x) => !x.hold)
   const out: Dest[] = []
   let left = qty
   // 期限管理があれば、期限の違う物は同じ区画に混ぜない（混ぜるとどれが古いか分からなくなる）
@@ -433,7 +440,7 @@ export function findPutawaySlots(s: GameState, lot: StageLot, qty: number, _m: M
     // 入れた後の期限が 2 種類までなら、奥と手前の 2 層で正しく記録できる（返品のように古い物でもよい）
     return new Set([x.exp, x.exp2, lot.exp].filter((e) => e != null)).size <= 2
   }
-  const same = slots.filter((x) => x.skuId === sku.id && x.actual + x.incoming < sku.unitsPerSlot && fits(x))
+  const same = (pre ? (pre.bySku.get(sku.id) ?? []) : slotList(s)).filter((x) => !x.hold && x.skuId === sku.id && x.actual + x.incoming < sku.unitsPerSlot && fits(x))
   for (const x of same) {
     if (left <= 0) break
     const room = sku.unitsPerSlot - x.actual - x.incoming
@@ -441,14 +448,14 @@ export function findPutawaySlots(s: GameState, lot: StageLot, qty: number, _m: M
     left -= room
   }
   if (left > 0) {
-    const empty = slots.filter((x) => x.skuId === null && x.actual === 0 && x.incoming === 0 && x.book === 0)
+    const empty = (pre ? pre.empty : slotList(s)).filter((x) => !x.hold && x.skuId === null && x.actual === 0 && x.incoming === 0 && x.book === 0)
     if (has(s, 'slotting') || has(s, 'aiSlotting')) {
       // 売れ筋ほど梱包台に近い・取りやすい段へ（ロケーション最適化の指示）
       const tx = s.tables[0]?.pos.x ?? 15
-      empty.sort((a, b) => Math.abs(a.access.x - tx) + a.level * 1.5 - (Math.abs(b.access.x - tx) + b.level * 1.5))
+      empty.sort((a, b) => far(a, tx) + a.level * 1.5 - (far(b, tx) + b.level * 1.5))
       if (sku.weight < 0.2) empty.reverse()
     } else {
-      empty.sort((a, b) => a.access.x - b.access.x || a.level - b.level || a.bay - b.bay)
+      empty.sort((a, b) => rowOf(a.access.z) - rowOf(b.access.z) || a.access.x - b.access.x || a.level - b.level || a.bay - b.bay)
     }
     for (const x of empty) {
       if (left <= 0) break
@@ -459,8 +466,11 @@ export function findPutawaySlots(s: GameState, lot: StageLot, qty: number, _m: M
   return out
 }
 
+/** 梱包台からの遠さ（横の距離 ＋ 奥の列の分） */
+const far = (x: Slot, tx: number) => Math.abs(x.access.x - tx) + rowOf(x.access.z) * 6
+
 function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | null {
-  const orders = task.orderIds!.map((id) => s.orders.find((o) => o.id === id)!)
+  const orders = task.orderIds!.map((id) => orderById(s, id)!)
   type Visit = { slot: Slot; qty: number; order: Order; skuId: string }
   const visits: Visit[] = []
   const reserved: Record<string, number> = {}
@@ -469,7 +479,9 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
   // 商品ごとの区画の索引（帳簿で探す／実物で探す）。注文の行ごとに全部の区画をなめない
   const byBook = new Map<string, Slot[]>()
   const byReal = new Map<string, Slot[]>()
+  const want = new Set(orders.flatMap((o) => o.lines.map((l) => l.skuId)))
   for (const x of slotList(s)) {
+    if (!(x.bookSkuId && want.has(x.bookSkuId)) && !(x.skuId && want.has(x.skuId))) continue
     if (x.bookSkuId) (byBook.get(x.bookSkuId) ?? byBook.set(x.bookSkuId, []).get(x.bookSkuId)!).push(x)
     if (x.skuId) (byReal.get(x.skuId) ?? byReal.set(x.skuId, []).get(x.skuId)!).push(x)
   }
@@ -577,7 +589,7 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
       }
       single += walkSeconds(route(p, tableIn))
     }
-    visits.sort((a, b) => a.slot.access.x - b.slot.access.x || a.slot.access.z - b.slot.access.z || (a.slot.id < b.slot.id ? -1 : a.slot.id > b.slot.id ? 1 : 0))
+    visits.sort((a, b) => rowOf(a.slot.access.z) - rowOf(b.slot.access.z) || a.slot.access.x - b.slot.access.x || a.slot.access.z - b.slot.access.z || (a.slot.id < b.slot.id ? -1 : a.slot.id > b.slot.id ? 1 : 0))
     let batched = 0
     let p = w.pos
     for (const v of visits) {
@@ -590,9 +602,9 @@ function buildPickpack(s: GameState, w: Worker, task: Task, m: Mode): Step[] | n
   if (has(s, 'slotting') || has(s, 'aiSlotting')) {
     // 効果：商品のある棚の平均より梱包台に近ければ、その分の往復が減った（見込み）。AI 配置があれば AI の効果に数える
     const stocked = slotList(s).filter((x) => x.actual > 0)
-    const avg = stocked.reduce((a, x) => a + Math.abs(x.access.x - tableIn.x), 0) / Math.max(1, stocked.length)
+    const avg = stocked.reduce((a, x) => a + far(x, tableIn.x), 0) / Math.max(1, stocked.length)
     let saved = 0
-    for (const v of visits) saved += Math.max(0, avg - Math.abs(v.slot.access.x - tableIn.x))
+    for (const v of visits) saved += Math.max(0, avg - far(v.slot, tableIn.x))
     addEffect(s, has(s, 'aiSlotting') ? 'aiSlotting' : 'slotting', (saved * 2) / O.walkSpeed)
   }
   // ロボット：取った物を運んでくれるので、人の歩きが減る。棚の場所の帳簿が違うと、違う棚へ行って待たされる
@@ -665,11 +677,11 @@ function claimTable(s: GameState, w: Worker): void {
   const steps: Step[] = [walk(w.pos, front, w, '梱包台へ')]
   // トータルピッキング：合計で取ってきた物を、梱包台で注文ごとに分ける（種まき）
   if (task.method === 'total' && (task.orderIds?.length ?? 0) > 1) {
-    const units = (task.orderIds ?? []).reduce((a, id) => a + (s.orders.find((o) => o.id === id)?.lines.reduce((b, l) => b + l.qty, 0) ?? 0), 0)
+    const units = (task.orderIds ?? []).reduce((a, id) => a + (orderById(s, id)?.lines.reduce((b, l) => b + l.qty, 0) ?? 0), 0)
     steps.push({ kind: 'sort', dur: dur(w, units * SORT_PER_UNIT), label: `種まき：取ってきた ${units} 個を ${task.orderIds!.length} 件の注文ごとに仕分け` })
   }
   for (const id of task.orderIds ?? []) {
-    const o = s.orders.find((x) => x.id === id)
+    const o = orderById(s, id)
     if (!o || o.status !== 'picking') continue
     const units = o.lines.reduce((a, l) => a + l.qty, 0)
     const scan = scanOn(s, w, 'shipScan')
@@ -841,7 +853,7 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
       return packEffect(s, w, st)
     case 'drop': {
       for (const id of task?.orderIds ?? []) {
-        const o = s.orders.find((x) => x.id === id)
+        const o = orderById(s, id)
         if (!o || o.status !== 'picking') continue
         if (o.stop) {
           // 出荷取消：梱包しないで、取った物を棚入れ待ちへ
@@ -886,7 +898,7 @@ function freeIfEmpty(sl: Slot): void {
 }
 
 function pickEffect(s: GameState, w: Worker, st: Step): void {
-  const o = s.orders.find((x) => x.id === st.orderId)
+  const o = orderById(s, st.orderId)
   if (!o || o.status !== 'picking') return
   const sl = s.slots[st.slotId!]
   const need = st.qty!
@@ -979,7 +991,7 @@ function pickEffect(s: GameState, w: Worker, st: Step): void {
 }
 
 function packEffect(s: GameState, w: Worker, st: Step): void {
-  const o = s.orders.find((x) => x.id === st.orderId)
+  const o = orderById(s, st.orderId)
   if (!o || o.status !== 'picking') return
   s.company.boxes = Math.max(0, s.company.boxes - 1)
   const scanned = scanOn(s, w, 'shipScan')
@@ -1057,7 +1069,7 @@ export function pickup(s: GameState): void {
   const byCustomer: Record<string, { n: number; late: number }> = {}
   const kept: typeof s.parcels = []
   for (const p of s.parcels) {
-    const o = s.orders.find((x) => x.id === p.orderId)!
+    const o = orderById(s, p.orderId)!
     if (blockedAtPickup(o)) {
       // 送り状が出ていない荷物は積めない（次の集荷まで残る）
       kept.push(p)
@@ -1115,7 +1127,8 @@ export function pickup(s: GameState): void {
     changeSatisfaction(c, d.late === 0 ? sat.onTimeDay : -sat.lateDayMax * Math.min(1, (2 * d.late) / d.n))
   }
   // 出荷済みの注文は 4 日たったら捨てる（クレームは 2 日後に来る）。保存と毎回の検索を軽くする
-  s.orders = s.orders.filter((o) => o.status !== 'shipped' || o.shippedT! > s.time - 4 * 86400)
+  // 誤出荷でない注文は、もう使わないので 1 日で捨てる（道のりは s.shipped に残る）
+  s.orders = s.orders.filter((o) => o.status !== 'shipped' || o.shippedT! > s.time - (o.wrong || o.wrongData ? 4 : 1) * 86400)
   if (n > 0) {
     notify(s, `配送会社が ${n} 件の荷物を集荷しました`, 'info')
     card(s, 'firstShip')
@@ -1124,7 +1137,7 @@ export function pickup(s: GameState): void {
 
 /** 誤出荷のクレーム：満足度が下がり、再発送の費用と作業がかかる（再発送は無料） */
 export function complaint(s: GameState, orderId: string): void {
-  const o = s.orders.find((x) => x.id === orderId)
+  const o = orderById(s, orderId)
   if (!o) return
   const c = s.customers.find((x) => x.id === o.customerId)!
   s.kpi.misShip++

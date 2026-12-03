@@ -21,7 +21,7 @@ const A = config.ai
 export function accuracy(s: GameState): number {
   let n = 0
   let ok = 0
-  for (const sl of Object.values(s.slots)) {
+  for (const sl of slotList(s)) {
     if (sl.actual === 0 && sl.book === 0) continue
     n++
     if (sl.book === sl.actual && (sl.actual === 0 || sl.bookSkuId === sl.skuId)) ok++

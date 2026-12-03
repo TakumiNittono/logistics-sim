@@ -2,7 +2,7 @@
  * 記録（WMS の履歴）と荷物の道のり（docs/08 §7・§8）。
  * シミュレーションの結果は変えない（乱数も使わない）。見せるためだけの記録。
  */
-import type { GameState, Order, SysId, Tx, TxKind } from './types'
+import type { GameState, Order, SysId, Tx, TxKind, Worker } from './types'
 import { carrierOf, trackingNo } from './codes'
 
 export const SYS: Record<SysId, { name: string; icon: string }> = {
@@ -44,6 +44,23 @@ export function tx(s: GameState, e: Omit<Tx, 'id' | 't'>): Tx {
   const k = `${e.from}>${e.to}`
   s.flows[k] = (s.flows[k] ?? 0) + 1
   return r
+}
+
+/**
+ * その人の端末。ハンディは共用で、作業を始める時に空いていれば持ち、終わると充電台に戻す。
+ * handy：持っている／dock：今は作業していない（端末は充電台）／list：全部使用中なので、WMS が印刷した紙のリスト／paper：WMS がない
+ */
+export function deviceOf(s: GameState, w: Worker): 'handy' | 'dock' | 'list' | 'paper' {
+  if (s.company.wms !== 'active') return 'paper'
+  if (w.scanner) return 'handy'
+  if (w.taskId) return 'list'
+  return s.company.handhelds > 0 ? 'dock' : 'list'
+}
+export const DEVICE = {
+  handy: { icon: '📟', label: 'ハンディ' },
+  dock: { icon: '🔌', label: '端末は充電台' },
+  list: { icon: '📄', label: '紙のリスト（端末が足りない）' },
+  paper: { icon: '📄', label: '紙' },
 }
 
 /** 注文の道のりに 1 歩足す */

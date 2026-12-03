@@ -8,8 +8,10 @@ import { fmtDate, fmtTime } from '../sim/calendar'
 import { asnNo, orderNo } from '../sim/codes'
 import { SYS, scanWord } from '../sim/trace'
 import type { GameState, Tx } from '../sim/types'
+import { FLOW, PHASE, STUCK, jobsByOrder, phaseOf, type Phase } from '../sim/orderflow'
 import { useGame } from '../game/store'
 import { frame, stepSim } from '../game/clock'
+import { OrderFlow } from './OrderFlow'
 import { Badge } from './wms/WmsScreen'
 
 type Item = { key: string; label: string; sub?: string; go: () => void }
@@ -17,16 +19,15 @@ type Stage = { id: string; icon: string; name: string; n: number; unit: string; 
 
 const cust = (g: GameState, id: string) => g.customers.find((c) => c.id === id)?.name ?? ''
 
-function stages(g: GameState, act: { trace: (id: string) => void; inbound: (id: string) => void; worker: (id: string) => void; stock: () => void }): { inb: Stage[]; out: Stage[] } {
+function stages(g: GameState, act: { order: (id: string) => void; inbound: (id: string) => void; worker: (id: string) => void; stock: () => void }): { inb: Stage[]; out: Stage[]; stuck: Stage[] } {
   const today = Math.floor(g.time / 86400)
-  const who = (orderId: string) => g.staff.find((w) => w.firedT === null && g.tasks.find((t) => t.id === w.taskId)?.orderIds?.includes(orderId))
-  const order = (o: GameState['orders'][number]): Item => {
-    const w = o.status === 'picking' ? who(o.id) : undefined
+  const order = (o: GameState['orders'][number], p: Phase): Item => {
+    const w = jobs.get(o.id)?.w
     return {
       key: o.id,
       label: `${orderNo(o.id)} ${cust(g, o.customerId)}`,
-      sub: w ? `${w.name}：${w.doing}` : `${fmtTime(o.receivedT)} 受注・${o.lines.reduce((a, l) => a + l.qty, 0)}個`,
-      go: () => (w ? act.worker(w.id) : act.trace(o.id)),
+      sub: p === 'shipped' ? `${fmtTime(o.shippedT!)} 出荷` : w && o.status === 'picking' ? `${w.name}：${w.doing}` : `${fmtTime(o.receivedT)} 受注・${o.lines.reduce((a, l) => a + l.qty, 0)}個`,
+      go: () => act.order(o.id),
     }
   }
   const ib = (st: GameState['inbounds'][number]['status']) => g.inbounds.filter((i) => i.status === st)
@@ -45,8 +46,19 @@ function stages(g: GameState, act: { trace: (id: string) => void; inbound: (id: 
   const arrived = ib('arrived')
   const unchecked = lots(['unchecked', 'checking'])
   const checked = lots(['checked', 'moving'])
-  const st = (k: string) => g.orders.filter((o) => o.status === k)
-  const shippedToday = (g.shipped ?? []).filter((x) => Math.floor(x.shippedT / 86400) === today)
+  const jobs = jobsByOrder(g)
+  const by = new Map<Phase, GameState['orders']>()
+  for (const o of g.orders) {
+    if (o.status === 'shipped' && Math.floor(o.shippedT! / 86400) !== today) continue
+    const p = phaseOf(o, jobs.get(o.id))
+    const l = by.get(p)
+    if (l) l.push(o)
+    else by.set(p, [o])
+  }
+  const stage = (p: Phase): Stage => {
+    const l = by.get(p) ?? []
+    return { id: p, icon: PHASE[p].icon, name: PHASE[p].short, n: l.length, unit: '件', hint: PHASE[p].hint, items: (p === 'shipped' ? l.slice(-30).reverse() : l).map((o) => order(o, p)), tone: STUCK.includes(p) ? 'bad' : undefined }
+  }
   return {
     inb: [
       { id: 'sched', icon: '📋', name: '入荷予定', n: sched.length, unit: '便', hint: '荷主から「いつ・何を・何個送る」というデータ（ASN）が届いている', items: sched.map((i) => ({ key: i.id, label: `${asnNo(i.id)} ${cust(g, i.customerId)}`, sub: `${fmtDate(i.arriveT)} ${fmtTime(i.arriveT)} 着予定・${i.lines.reduce((a, l) => a + l.cases, 0)}箱`, go: () => act.inbound(i.id) })) },
@@ -55,13 +67,8 @@ function stages(g: GameState, act: { trace: (id: string) => void; inbound: (id: 
       { id: 'checked', icon: '🛒', name: '棚入れ待ち・運搬中', n: checked.length, unit: '山', hint: '検品が済んだ箱を台車で棚へ。棚番を読んで「ここに置いた」を記録', items: checked.map(lotItem) },
       { id: 'stored', icon: '🗄️', name: '棚の中（保管）', n: stored, unit: '個', hint: '出荷を待っている在庫', items: [{ key: 'stock', label: 'WMS の在庫照会で見る', go: act.stock }] },
     ],
-    out: [
-      { id: 'waiting', icon: '🧾', name: '受注（未引当）', n: st('waiting').length, unit: '件', hint: '注文データは届いたが、まだ誰も取りに行っていない', items: st('waiting').map(order) },
-      { id: 'picking', icon: '🚶', name: 'ピッキング中', n: st('picking').length, unit: '件', hint: '在庫を引き当てて、作業員が棚から取っている', items: st('picking').map(order) },
-      { id: 'packed', icon: '📦', name: '梱包済・集荷待ち', n: st('packed').length, unit: '件', hint: '送り状を貼って出荷場に置いた。運送会社の集荷を待つ', items: st('packed').map(order) },
-      { id: 'shipped', icon: '✅', name: '今日の出荷', n: shippedToday.length, unit: '件', hint: '運送会社に渡して「出荷確定」のデータを送った', items: shippedToday.slice(-30).reverse().map((r) => ({ key: r.id, label: `${orderNo(r.id)} ${cust(g, r.customerId)}`, sub: `${fmtTime(r.shippedT)} 出荷`, go: () => act.trace(r.id) })) },
-      { id: 'back', icon: '⛔', name: '欠品', n: st('backorder').length, unit: '件', hint: '在庫が足りなくて止まっている（荷主の入荷待ち）', items: st('backorder').map(order), tone: 'bad' },
-    ],
+    out: FLOW.map(stage),
+    stuck: STUCK.map(stage),
   }
 }
 
@@ -76,15 +83,18 @@ export function LiveView() {
   const xray = useGame((s) => s.xray)
   const [open, setOpen] = useState<string | null>(null)
   const [tab, setTab] = useState<'flow' | 'feed'>('flow')
+  const [pick, setPick] = useState<string | null>(null)
   // 止めた直後に 3D を 1 枚描いて、人の頭の上の吹き出しの位置を出す
   useEffect(() => frame.invalidate?.(), [])
   const act = {
-    trace: (id: string) => openScreen('trace', id),
+    order: (id: string) => setPick(id),
     inbound: (id: string) => openScreen('inbound', id),
     worker: (id: string) => select({ kind: 'worker', id }),
     stock: () => openScreen('stock'),
   }
-  const { inb, out } = stages(g, act)
+  const { inb, out, stuck } = stages(g, act)
+  const picked = pick ? g.orders.find((o) => o.id === pick) : undefined
+  const worker = picked ? jobsByOrder(g).get(picked.id)?.w : undefined
   const feed = [...(g.txlog ?? [])].slice(-60).reverse()
   const step = (m: 'tx' | number) => {
     stepSim(m)
@@ -136,12 +146,37 @@ export function LiveView() {
         ))}
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-3">
-        {tab === 'flow' ? (
+        {tab === 'flow' && pick ? (
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 text-xs">
+              <button onClick={() => setPick(null)} className="rounded bg-slate-100 px-2 py-1 hover:bg-slate-200">← 全体の流れ</button>
+              <b className="font-mono text-sm">{orderNo(pick)}</b>
+              <span className="truncate text-slate-500">{picked && cust(g, picked.customerId)}</span>
+            </div>
+            {picked ? (
+              <>
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  {picked.status !== 'shipped' && (
+                    <button onClick={() => stepSim({ order: picked.id })} className="rounded-md bg-sky-600 px-2 py-1 font-bold text-white hover:bg-sky-500" title="この注文が次の工程に移るところまで、倉庫全体の時間を進めて止める（最大 2 日）">
+                      ▶| この注文が次に動くまで
+                    </button>
+                  )}
+                  {worker && <button onClick={() => select({ kind: 'worker', id: worker.id })} className="rounded-md bg-slate-100 px-2 py-1 hover:bg-slate-200">👤 {worker.name} を見る</button>}
+                  <button onClick={() => openScreen('trace', picked.id)} className="rounded-md bg-slate-100 px-2 py-1 hover:bg-slate-200">🔍 WMS で追跡</button>
+                </div>
+                <OrderFlow g={g} o={picked} />
+              </>
+            ) : (
+              <p className="text-sm text-slate-500">この注文はもう一覧にありません（取消、または出荷から 1 日たった）。</p>
+            )}
+          </div>
+        ) : tab === 'flow' ? (
           <div className="space-y-3">
             <Lane title="入荷の流れ（荷主 → 棚）" stages={inb} open={open} setOpen={setOpen} />
             <Lane title="出荷の流れ（注文 → お客さん）" stages={out} open={open} setOpen={setOpen} />
+            <Lane title="流れから外れて止まっている注文" stages={stuck} open={open} setOpen={setOpen} arrow={false} />
             <p className="text-[11px] leading-relaxed text-slate-500">
-              数字を押すと中身が出ます。名前を押すとその人のハンディの画面、注文番号を押すと WMS の追跡（その荷物の道のり）が開きます。3D の人の頭の上にも、今していることが出ています。
+              数字を押すと中身が出ます。注文を押すと、今どこ・なぜ・次は何かと、担当の人のこの先の手順が出ます。「この注文が次に動くまで」で 1 工程ずつ追えます。3D の人の頭の上にも、今していることが出ています。
             </p>
           </div>
         ) : (
@@ -178,22 +213,22 @@ export function LiveView() {
   )
 }
 
-function Lane({ title, stages, open, setOpen }: { title: string; stages: Stage[]; open: string | null; setOpen: (s: string | null) => void }) {
+function Lane({ title, stages, open, setOpen, arrow = true }: { arrow?: boolean; title: string; stages: Stage[]; open: string | null; setOpen: (s: string | null) => void }) {
   const cur = stages.find((s) => s.id === open)
   return (
     <div className="rounded-xl bg-white p-2 ring-1 ring-slate-200">
       <div className="mb-1.5 text-xs font-bold text-slate-600">{title}</div>
       <div className="flex items-stretch gap-0.5">
         {stages.map((s, i) => (
-          <div key={s.id} className="flex flex-1 items-center gap-0.5">
-            {i > 0 && <span className="text-slate-300">›</span>}
+          <div key={s.id} className="flex min-w-0 flex-1 items-center gap-0.5">
+            {i > 0 && arrow && <span className="text-slate-300">›</span>}
             <button
               onClick={() => setOpen(open === s.id ? null : s.id)}
               title={s.hint}
-              className={`flex-1 rounded-lg px-1 py-1.5 text-center ring-1 transition ${open === s.id ? 'bg-sky-600 text-white ring-sky-600' : s.tone === 'bad' && s.n > 0 ? 'bg-rose-50 ring-rose-200' : s.n > 0 ? 'bg-sky-50 ring-sky-200 hover:ring-sky-400' : 'bg-slate-50 text-slate-400 ring-slate-100'}`}
+              className={`min-w-0 flex-1 rounded-lg px-0.5 py-1.5 text-center ring-1 transition ${open === s.id ? 'bg-sky-600 text-white ring-sky-600' : s.tone === 'bad' && s.n > 0 ? 'bg-rose-50 ring-rose-200' : s.n > 0 ? 'bg-sky-50 ring-sky-200 hover:ring-sky-400' : 'bg-slate-50 text-slate-400 ring-slate-100'}`}
             >
               <div className="text-base leading-none">{s.icon}</div>
-              <div className="num text-sm font-black">{s.n.toLocaleString('ja-JP')}</div>
+              <div className={`num font-black leading-5 ${s.n >= 1000 && stages.length > 5 ? 'text-[11px]' : 'text-sm'}`}>{s.n.toLocaleString('ja-JP')}</div>
               <div className="text-[9px] leading-tight">{s.name}</div>
             </button>
           </div>

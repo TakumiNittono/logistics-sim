@@ -6,16 +6,21 @@ import { config } from '../sim/config'
 import { advanceTo, isQuiet, nextEventT, nobodyOnShift } from '../sim/engine'
 import { dayIndex } from '../sim/calendar'
 import { unseenItems } from '../sim/office'
+import { jobsByOrder, phaseOf } from '../sim/orderflow'
 import { saveTo, useGame } from './store'
 
 let raf = 0
 let autoFailed = false
+let lastAuto = 0
 
 /** 自動保存。遊びは止めず、失敗した時だけ 1 回知らせる */
 function autoSave(force = false) {
   const st = useGame.getState()
   const g = st.game
   if (!g || g.phase !== 'running') return
+  // 大きい会社のセーブは 10MB になる。100 倍速だと数秒に 1 回書いて引っかかるので、20 秒に 1 回まで（窓から離れた時は必ず書く）
+  if (!force && Date.now() - lastAuto < 20_000) return
+  lastAuto = Date.now()
   saveTo('auto', g, { force }).then(
     () => {
       autoFailed = false
@@ -127,9 +132,10 @@ if (typeof window !== 'undefined') {
  * コマ送り（止めて中を見る）。速度は 0 のまま、時間だけ進める。
  *  'tx'：次の記録（スキャン 1 回・データ 1 通・トラックの到着…）が出るまで、出来事を 1 つずつ進める
  *  数字：その秒数だけ進める
+ *  { order }：その注文の工程が変わるまで（最大 2 日。事務所の仕事が来たらそこで止まる）
  * 出た記録を光らせ、その記録をした作業員を選んで、ハンディの画面を右に出す。
  */
-export function stepSim(mode: 'tx' | number): number | null {
+export function stepSim(mode: 'tx' | number | { order: string }): number | null {
   const st = useGame.getState()
   const g = st.game
   if (!g || g.phase !== 'running') return null
@@ -143,6 +149,19 @@ export function stepSim(mode: 'tx' | number): number | null {
       if (t > limit) break
       advanceTo(g, t, 1)
       if (lastId() !== before) break
+    }
+  } else if (typeof mode === 'object') {
+    const at = () => {
+      const o = g.orders.find((x) => x.id === mode.order)
+      return o ? phaseOf(o, o.status === 'picking' ? jobsByOrder(g).get(o.id) : undefined) : null
+    }
+    const from = at()
+    const limit = g.time + 2 * 86400
+    const office = unseenItems(g).length
+    while (g.phase === 'running' && at() === from && unseenItems(g).length <= office) {
+      const t = nextEventT(g)
+      if (t > limit) break
+      advanceTo(g, t, 1)
     }
   } else advanceTo(g, g.time + mode)
   frame.simTime = g.time

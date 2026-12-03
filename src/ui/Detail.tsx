@@ -1,4 +1,6 @@
 /** 右側の詳細パネル（クリックした物の中身） */
+import { DEVICE, deviceOf } from '../sim/trace'
+import { orderById } from '../sim/warehouse'
 import { useState } from 'react'
 import { config } from '../sim/config'
 import { fmtTime } from '../sim/calendar'
@@ -91,7 +93,7 @@ export function Detail() {
         <Row k="今していること" v={w.doing} />
         <Row k="作業の進み" v={task ? `${w.stepIndex + 1} / ${w.steps.length} 手順（${fmtTime(w.stepEndT)} まで）` : '−'} />
         <Row k="能力" v={`${(w.skill * 100).toFixed(0)}%（経験で上がる）`} />
-        <Row k="ハンディ端末" v={w.scanner ? '持っている' : 'なし'} />
+        <Row k="ハンディ端末" v={DEVICE[deviceOf(g, w)].label} />
         <Row k="今月の勤務" v={`${w.hoursThisMonth.toFixed(1)}時間（残業 ${w.overtimeThisMonth.toFixed(1)}）`} />
         <Row k="1か月の人件費" v={w.kind === 'founder' ? `${yen(config.staff.founder.pay + config.staff.founder.socialInsurance)}（役員報酬＋社保）` : w.kind === 'fulltime' ? yen(config.staff.fulltime.salary + config.staff.fulltime.socialInsurance) : '時給×働いた時間'} />
       </div>
@@ -107,7 +109,7 @@ export function Detail() {
     if (!t) return null
     if (t.kind === 'carrier') {
       const cr = CARRIERS.find((c) => c.id === t.carrier) ?? CARRIERS[1]
-      const mine = g.parcels.map((p) => g.orders.find((o) => o.id === p.orderId)).filter((o): o is NonNullable<typeof o> => !!o && carrierOf(o).id === cr.id)
+      const mine = g.parcels.map((p) => orderById(g, p.orderId)).filter((o): o is NonNullable<typeof o> => !!o && carrierOf(o).id === cr.id)
       title = `${cr.name} の集荷（${t.size ?? '2t'}）`
       body = (
         <div className="space-y-1.5 text-sm">
