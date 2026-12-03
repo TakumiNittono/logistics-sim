@@ -62,7 +62,7 @@ export function handyView(s: GameState, w: Worker): HandyView {
             : [{ k: '商品', v: '（まだ読んでいません）' }]),
         ],
         scan: st.kind === 'walk' ? { kind: 'itf14', value: itfOf(sku.id), label: 'ケースのバーコード' } : undefined,
-        prompt: read ? '数を数えて入力してください' : '入荷場でケースのバーコードをスキャン',
+        prompt: read ? (ret ? '状態を見て、良品か不良かを入力してください' : '数えて入力 → 予定と同じなら「確定」で OK。違えば差異になり、荷主に報告') : '入荷場でケースのバーコードをスキャン',
         progress: read ? `検品中… ${fmtTime(w.stepEndT)} 完了予定` : undefined,
       }
     }

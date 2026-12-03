@@ -6,6 +6,7 @@ import { config } from '../sim/config'
 import { advanceTo, isQuiet, nextEventT, nobodyOnShift } from '../sim/engine'
 import { dayIndex } from '../sim/calendar'
 import { unseenItems } from '../sim/office'
+import { inPhaseOf, type Unit } from '../sim/inboundflow'
 import { jobsByOrder, phaseOf } from '../sim/orderflow'
 import { saveTo, useGame } from './store'
 
@@ -132,10 +133,10 @@ if (typeof window !== 'undefined') {
  * コマ送り（止めて中を見る）。速度は 0 のまま、時間だけ進める。
  *  'tx'：次の記録（スキャン 1 回・データ 1 通・トラックの到着…）が出るまで、出来事を 1 つずつ進める
  *  数字：その秒数だけ進める
- *  { order }：その注文の工程が変わるまで（最大 2 日。事務所の仕事が来たらそこで止まる）
+ *  { order }・{ unit }：その注文・その入荷の山の工程が変わるまで（最大 2 日、入荷は 7 日。事務所の仕事が来たらそこで止まる）
  * 出た記録を光らせ、その記録をした作業員を選んで、ハンディの画面を右に出す。
  */
-export function stepSim(mode: 'tx' | number | { order: string }): number | null {
+export function stepSim(mode: 'tx' | number | { order: string } | { unit: Unit }): number | null {
   const st = useGame.getState()
   const g = st.game
   if (!g || g.phase !== 'running') return null
@@ -152,11 +153,12 @@ export function stepSim(mode: 'tx' | number | { order: string }): number | null 
     }
   } else if (typeof mode === 'object') {
     const at = () => {
+      if ('unit' in mode) return inPhaseOf(g, mode.unit)
       const o = g.orders.find((x) => x.id === mode.order)
       return o ? phaseOf(o, o.status === 'picking' ? jobsByOrder(g).get(o.id) : undefined) : null
     }
     const from = at()
-    const limit = g.time + 2 * 86400
+    const limit = g.time + ('unit' in mode ? 7 : 2) * 86400
     const office = unseenItems(g).length
     while (g.phase === 'running' && at() === from && unseenItems(g).length <= office) {
       const t = nextEventT(g)

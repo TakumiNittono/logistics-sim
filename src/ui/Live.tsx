@@ -12,6 +12,8 @@ import { FLOW, PHASE, STUCK, jobsByOrder, phaseOf, type Phase } from '../sim/ord
 import { useGame } from '../game/store'
 import { frame, stepSim } from '../game/clock'
 import { OrderFlow } from './OrderFlow'
+import { InboundFlow } from './InboundFlow'
+import { inPhaseOf, jobOfUnit, resolveUnit, type Unit } from '../sim/inboundflow'
 import { Badge } from './wms/WmsScreen'
 
 type Item = { key: string; label: string; sub?: string; go: () => void }
@@ -19,7 +21,7 @@ type Stage = { id: string; icon: string; name: string; n: number; unit: string; 
 
 const cust = (g: GameState, id: string) => g.customers.find((c) => c.id === id)?.name ?? ''
 
-function stages(g: GameState, act: { order: (id: string) => void; inbound: (id: string) => void; worker: (id: string) => void; stock: () => void }): { inb: Stage[]; out: Stage[]; stuck: Stage[] } {
+function stages(g: GameState, act: { order: (id: string) => void; unit: (u: Unit) => void; stock: () => void }): { inb: Stage[]; out: Stage[]; stuck: Stage[] } {
   const today = Math.floor(g.time / 86400)
   const order = (o: GameState['orders'][number], p: Phase): Item => {
     const w = jobs.get(o.id)?.w
@@ -38,7 +40,7 @@ function stages(g: GameState, act: { order: (id: string) => void; inbound: (id: 
       key: l.id,
       label: `${g.skus[l.skuId]?.name ?? l.skuId} ${l.cases}箱`,
       sub: w ? `${w.name}：${w.doing}` : `${asnNo(l.inboundId)}・${{ unchecked: '検品待ち', checking: '検品中', checked: '棚入れ待ち', moving: '棚へ運搬中' }[l.state]}`,
-      go: () => (w ? act.worker(w.id) : act.inbound(l.inboundId)),
+      go: () => act.unit({ ib: l.inboundId, sku: l.skuId, lot: l.id }),
     }
   }
   const stored = Object.values(g.slots).reduce((a, s) => a + s.actual, 0)
@@ -61,8 +63,8 @@ function stages(g: GameState, act: { order: (id: string) => void; inbound: (id: 
   }
   return {
     inb: [
-      { id: 'sched', icon: '📋', name: '入荷予定', n: sched.length, unit: '便', hint: '荷主から「いつ・何を・何個送る」というデータ（ASN）が届いている', items: sched.map((i) => ({ key: i.id, label: `${asnNo(i.id)} ${cust(g, i.customerId)}`, sub: `${fmtDate(i.arriveT)} ${fmtTime(i.arriveT)} 着予定・${i.lines.reduce((a, l) => a + l.cases, 0)}箱`, go: () => act.inbound(i.id) })) },
-      { id: 'arrived', icon: '🚚', name: '到着・荷下ろし', n: arrived.length, unit: '台', hint: 'トラックが着いて、箱を入荷場に降ろしている', items: arrived.map((i) => ({ key: i.id, label: `${asnNo(i.id)} ${cust(g, i.customerId)}`, sub: `${fmtTime(i.arriveT)} 着`, go: () => act.inbound(i.id) })) },
+      { id: 'sched', icon: '📋', name: '入荷予定', n: sched.length, unit: '便', hint: '荷主から「いつ・何を・何個送る」というデータ（ASN）が届いている', items: sched.map((i) => ({ key: i.id, label: `${asnNo(i.id)} ${cust(g, i.customerId)}`, sub: `${fmtDate(i.arriveT)} ${fmtTime(i.arriveT)} 着予定・${i.lines.reduce((a, l) => a + l.cases, 0)}箱`, go: () => act.unit({ ib: i.id, sku: i.lines[0].skuId }) })) },
+      { id: 'arrived', icon: '🚚', name: '到着・荷下ろし', n: arrived.length, unit: '台', hint: 'トラックが着いて、箱を入荷場に降ろしている', items: arrived.map((i) => ({ key: i.id, label: `${asnNo(i.id)} ${cust(g, i.customerId)}`, sub: `${fmtTime(i.arriveT)} 着`, go: () => act.unit({ ib: i.id, sku: i.lines[0].skuId }) })) },
       { id: 'uncheck', icon: '🔎', name: '検品待ち・検品中', n: unchecked.length, unit: '山', hint: '箱のバーコードを読んで、予定の数と合っているか確かめる', items: unchecked.map(lotItem) },
       { id: 'checked', icon: '🛒', name: '棚入れ待ち・運搬中', n: checked.length, unit: '山', hint: '検品が済んだ箱を台車で棚へ。棚番を読んで「ここに置いた」を記録', items: checked.map(lotItem) },
       { id: 'stored', icon: '🗄️', name: '棚の中（保管）', n: stored, unit: '個', hint: '出荷を待っている在庫', items: [{ key: 'stock', label: 'WMS の在庫照会で見る', go: act.stock }] },
@@ -84,12 +86,12 @@ export function LiveView() {
   const [open, setOpen] = useState<string | null>(null)
   const [tab, setTab] = useState<'flow' | 'feed'>('flow')
   const [pick, setPick] = useState<string | null>(null)
+  const [unit, setUnit] = useState<Unit | null>(null)
   // 止めた直後に 3D を 1 枚描いて、人の頭の上の吹き出しの位置を出す
   useEffect(() => frame.invalidate?.(), [])
   const act = {
     order: (id: string) => setPick(id),
-    inbound: (id: string) => openScreen('inbound', id),
-    worker: (id: string) => select({ kind: 'worker', id }),
+    unit: (u: Unit) => setUnit(u),
     stock: () => openScreen('stock'),
   }
   const { inb, out, stuck } = stages(g, act)
@@ -146,7 +148,9 @@ export function LiveView() {
         ))}
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-3">
-        {tab === 'flow' && pick ? (
+        {tab === 'flow' && unit ? (
+          <InboundDetail g={g} unit={unit} setUnit={setUnit} />
+        ) : tab === 'flow' && pick ? (
           <div className="space-y-2">
             <div className="flex items-center gap-2 text-xs">
               <button onClick={() => setPick(null)} className="rounded bg-slate-100 px-2 py-1 hover:bg-slate-200">← 全体の流れ</button>
@@ -176,7 +180,7 @@ export function LiveView() {
             <Lane title="出荷の流れ（注文 → お客さん）" stages={out} open={open} setOpen={setOpen} />
             <Lane title="流れから外れて止まっている注文" stages={stuck} open={open} setOpen={setOpen} arrow={false} />
             <p className="text-[11px] leading-relaxed text-slate-500">
-              数字を押すと中身が出ます。注文を押すと、今どこ・なぜ・次は何かと、担当の人のこの先の手順が出ます。「この注文が次に動くまで」で 1 工程ずつ追えます。3D の人の頭の上にも、今していることが出ています。
+              数字を押すと中身が出ます。入荷の箱や注文を押すと、今どこ・誰が・なぜ・次は何かと、担当の人のこの先の手順が出ます。「次に動くまで」で 1 工程ずつ追えます。3D の人の頭の上にも、今していることが出ています。
             </p>
           </div>
         ) : (
@@ -209,6 +213,47 @@ export function LiveView() {
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+function InboundDetail({ g, unit, setUnit }: { g: GameState; unit: Unit; setUnit: (u: Unit | null) => void }) {
+  const select = useGame((s) => s.select)
+  const openScreen = useGame((s) => s.openScreen)
+  const u = resolveUnit(g, unit)
+  const ib = g.inbounds.find((i) => i.id === u.ib)
+  const w = jobOfUnit(g, u)?.w
+  const go = () => {
+    stepSim({ unit: u })
+    // 荷下ろしが済むと山ができる。同じ山を追い続ける
+    setUnit(resolveUnit(g, u))
+  }
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center gap-2 text-xs">
+        <button onClick={() => setUnit(null)} className="shrink-0 rounded bg-slate-100 px-2 py-1 hover:bg-slate-200">← 全体の流れ</button>
+        <b className="font-mono text-sm">{asnNo(u.ib)}</b>
+        <span className="truncate text-slate-500">{ib && cust(g, ib.customerId)}</span>
+      </div>
+      {ib && (
+        <select value={u.sku} onChange={(e) => setUnit({ ib: u.ib, sku: e.target.value })} className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs">
+          {ib.lines.map((l) => (
+            <option key={l.skuId} value={l.skuId}>
+              {g.skus[l.skuId]?.name ?? l.skuId}（{l.cases}箱・{l.declared}個）
+            </option>
+          ))}
+        </select>
+      )}
+      <div className="flex flex-wrap gap-1.5 text-xs">
+        {inPhaseOf(g, u) !== 'stored' && (
+          <button onClick={go} className="rounded-md bg-sky-600 px-2 py-1 font-bold text-white hover:bg-sky-500" title="この箱が次の工程に移るところまで、倉庫全体の時間を進めて止める（最大 7 日）">
+            ▶| この箱が次に動くまで
+          </button>
+        )}
+        {w && <button onClick={() => select({ kind: 'worker', id: w.id })} className="rounded-md bg-slate-100 px-2 py-1 hover:bg-slate-200">👤 {w.name} を見る</button>}
+        <button onClick={() => openScreen('inbound', u.ib)} className="rounded-md bg-slate-100 px-2 py-1 hover:bg-slate-200">📥 WMS の入荷画面</button>
+      </div>
+      <InboundFlow g={g} unit={u} setUnit={setUnit} />
     </div>
   )
 }

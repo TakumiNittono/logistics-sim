@@ -17,6 +17,7 @@ export default function App() {
   const phase = useGame((s) => s.game?.phase)
   const cleared = useGame((s) => s.game?.progress.cleared)
   // 止めると「中を見る」画面になる（社長として見ている時）
+  const selected = useGame((s) => s.selection !== null)
   const watching = useGame((s) => s.speed === 0 && s.viewer.kind === 'owner' && s.game?.phase === 'running')
   const [clearSeen, setClearSeen] = useState(false)
   useEffect(() => {
@@ -60,9 +61,10 @@ export default function App() {
             {watching && <SceneTags />}
             <TopBar />
             {watching ? <LiveView /> : <Objectives />}
-            <Advisor />
+            {!(watching && selected) && <Advisor />}
             <Detail />
-            <Notifications />
+            {/* 止めている間は、ハンディの画面と重なるので出さない（再開すると直近の分が出る） */}
+            {!watching && <Notifications />}
             <Drawer />
             <BottomMenu />
             <CardModal />

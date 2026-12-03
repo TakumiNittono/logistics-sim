@@ -786,10 +786,11 @@ function applyEffect(s: GameState, w: Worker, st: Step): void {
       s.kpi.unitsInspected += lot.actual
       {
         const scan = scanOn(s, w, 'inboundScan')
+        const was = s.inbounds.find((x) => x.id === lot.inboundId)?.lines.find((l) => l.skuId === lot.skuId)?.inspected ?? 0
         tx(s, {
           kind: 'inspect', who: w.name, ...dev(s, w), ref: lot.inboundId, ok: true,
           code: scan ? itfOf(sku.id) : undefined, codeKind: scan ? 'itf14' : undefined,
-          table: '入荷予定（検品数）', before: '0', after: `${counted}個`,
+          table: '入荷予定（検品数）', before: `${was}個`, after: `${was + counted}個`,
           text: scan ? `${asnNo(lot.inboundId)}：ケースのバーコードを読んで検品 ${sku.name} ${lot.cases}箱 → ${counted}個` : `${asnNo(lot.inboundId)}：目で数えて伝票に記入 ${sku.name} ${lot.cases}箱 → ${counted}個`,
           truth: counted !== lot.actual ? `数え間違い：実物は ${lot.actual}個（${counted - lot.actual > 0 ? '+' : ''}${counted - lot.actual}）` : undefined,
         })

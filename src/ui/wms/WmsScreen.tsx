@@ -20,6 +20,8 @@ import { OfficeTasks } from './Office'
 import { openItems } from '../../sim/office'
 import { FLOW, PHASE, STUCK, jobsByOrder, phaseOf, type Phase } from '../../sim/orderflow'
 import { OrderFlow } from '../OrderFlow'
+import { InboundFlow } from '../InboundFlow'
+import { lineChecked, type Unit } from '../../sim/inboundflow'
 
 export const KIND: Record<TxKind, { label: string; color: string }> = {
   order: { label: '受注', color: 'bg-indigo-100 text-indigo-800' },
@@ -331,6 +333,7 @@ function Inbound({ g, sel, client }: { g: GameState; sel?: string; client: strin
   const [st, setSt] = useState('')
   const [no, setNo] = useState('')
   const [labels, setLabels] = useState(false)
+  const [unit, setUnit] = useState<Unit | null>(null)
   const list = [...g.inbounds].filter((i) => (!client || i.customerId === client) && (!st || i.status === st) && (!no || asnNo(i.id).toUpperCase().includes(no.trim().toUpperCase()))).reverse()
   const ib = g.inbounds.find((x) => x.id === sel) ?? list[0]
   const ST = { scheduled: '予定', arrived: '到着・荷下ろし中', unloaded: '検品・棚入れ中', done: '完了' }
@@ -360,7 +363,7 @@ function Inbound({ g, sel, client }: { g: GameState; sel?: string; client: strin
             </p>
             <div className="mt-1 flex items-center gap-3 text-xs">
               <span>
-                検品済み <b className="num">{ib.lines.filter((l) => l.inspected !== undefined).length}</b> / {ib.lines.length} 品目
+                検品済み <b className="num">{ib.lines.filter((l) => lineChecked(g, ib, l) === 'done').length}</b> / {ib.lines.length} 品目
               </span>
               <button onClick={() => setLabels(!labels)} className="border border-slate-400 bg-slate-100 px-2 hover:bg-sky-50">
                 🖨 {labels ? '印刷用バーコードを閉じる' : '印刷用バーコード'}
@@ -388,6 +391,17 @@ function Inbound({ g, sel, client }: { g: GameState; sel?: string; client: strin
               )}
             </div>
           )}
+          {unit?.ib === ib.id ? (
+            <div className="border border-slate-400 bg-[#f7f9fc] p-2">
+              <div className="mb-2 flex items-center text-xs">
+                <b className="text-sm">{g.skus[unit.sku]?.name}</b>
+                <button onClick={() => setUnit(null)} className="ml-auto border border-slate-400 bg-white px-2 hover:bg-sky-50">閉じる</button>
+              </div>
+              <InboundFlow g={g} unit={unit} setUnit={setUnit} office />
+            </div>
+          ) : (
+            <p className="text-[11px] text-slate-600">商品の行を押すと、今どこか・誰がやるか・どこに置くか・誰が OK を出すかが出ます。</p>
+          )}
           <div className="flex gap-3 text-[11px]">
             <span><b className="bg-sky-100 px-1 text-sky-800">予</b> 荷主から先に届いた予定</span>
             <span><b className="bg-emerald-100 px-1 text-emerald-800">実</b> 現場で読んで数えた実績</span>
@@ -397,20 +411,23 @@ function Inbound({ g, sel, client }: { g: GameState; sel?: string; client: strin
             head={['商品', 'JAN', '予 ケース', '予 数量', '実 検品数', '実 差異', 'ロット', '期限']}
             rows={ib.lines.map((l) => {
               const insp = l.inspected
-              const done = insp !== undefined
-              const diff = done ? insp - l.declared : 0
+              const state = lineChecked(g, ib, l) // 検品は 4 箱ずつの山で進む。全部の山が済むまで差異は出さない
+              const done = state === 'done'
+              const diff = done ? insp! - l.declared : 0
               const plan = (v: string) => (done ? <span className="text-emerald-800">{v}</span> : <span className="text-sky-700"><b className="mr-1 bg-sky-100 text-[10px]">予</b>{v}</span>)
               return [
                 g.skus[l.skuId]?.name ?? l.skuId,
                 <span className="font-mono">{janOf(l.skuId)}</span>,
                 <span className="num text-sky-800">{l.cases}</span>,
                 <span className="num text-sky-800">{l.declared}</span>,
-                done ? <b className="num text-emerald-800">{insp}</b> : <span className="text-slate-400">未検品</span>,
+                done ? <b className="num text-emerald-800">{insp}</b> : state === 'part' ? <span className="num text-amber-700">{insp}（途中）</span> : <span className="text-slate-400">未検品</span>,
                 !done ? '' : <span className={diff === 0 ? 'text-emerald-700' : 'font-bold text-rose-600'}>{diff === 0 ? '一致' : diff > 0 ? `+${diff}` : diff}</span>,
                 l.exp ? plan(lotNo(ib.id, l.skuId)) : <span className="text-slate-400">管理なし</span>,
                 l.exp ? plan(fmtDate(l.exp * 86400)) : <span className="text-slate-400">−</span>,
               ]
             })}
+            onRow={(i) => setUnit({ ib: ib.id, sku: ib.lines[i].skuId })}
+            active={unit?.ib === ib.id ? ib.lines.findIndex((l) => l.skuId === unit.sku) : undefined}
           />
         </div>
       )}
