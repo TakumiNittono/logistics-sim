@@ -152,9 +152,18 @@ export function suggest(s: GameState, skuId: string, qty: number, exp?: number, 
 }
 
 /** 入荷の行のうち、まだ棚に入れ終わっていないもの（入庫指示の画面の行） */
-export type PlanRow = { ib: Inbound; skuId: string; cases: number; qty: number; exp?: number; exp2?: number; state: '到着前' | '荷下ろし' | '検品待ち' | '検品中' | '指示待ち' | '棚入れ中' | '完了'; plan: string[]; by?: 'you' | 'clerk' | 'wms' }
+export type PlanRow = { ib: Inbound; skuId: string; cases: number; qty: number; exp?: number; exp2?: number; state: '到着前' | '荷下ろし' | '検品待ち' | '検品中' | '指示待ち' | '空き棚なし' | '棚入れ中' | '完了'; plan: string[]; by?: 'you' | 'clerk' | 'wms' }
 export function planRows(s: GameState): PlanRow[] {
   const rows: PlanRow[] = []
+  // 温度帯ごとの空き棚の数と、商品ごとの「同じ商品の棚の空き」（1 回なめるだけ）
+  const empty: Record<string, number> = {}
+  const sameRoom = new Map<string, number>()
+  for (const sl of slotList(s)) {
+    if (sl.hold) continue
+    if (sl.skuId === null && sl.actual === 0 && sl.incoming === 0 && sl.book === 0) empty[sl.zone ?? 'ambient'] = (empty[sl.zone ?? 'ambient'] ?? 0) + 1
+    else if (sl.skuId) sameRoom.set(sl.skuId, (sameRoom.get(sl.skuId) ?? 0) + Math.max(0, s.skus[sl.skuId].unitsPerSlot - sl.actual - sl.incoming))
+  }
+  const noRoom = (skuId: string) => !(empty[s.skus[skuId].temp ?? 'ambient'] ?? 0) && !(sameRoom.get(skuId) ?? 0)
   for (const ib of s.inbounds) {
     if (ib.status === 'done') continue
     for (const l of ib.lines) {
@@ -166,6 +175,7 @@ export function planRows(s: GameState): PlanRow[] {
         : lots.some((x) => x.state === 'unchecked') ? '検品待ち'
         : lots.some((x) => x.state === 'checking') ? '検品中'
         : lots.some((x) => x.state === 'moving') ? '棚入れ中'
+        : noRoom(l.skuId) ? '空き棚なし'
         : '指示待ち'
       rows.push({ ib, skuId: l.skuId, cases: l.cases, qty: lots.length ? lots.reduce((a, x) => a + x.actual, 0) : l.declared, exp: l.exp, exp2: l.exp2, state, plan: ib.plan?.[l.skuId] ?? [], by: ib.planBy?.[l.skuId] })
     }

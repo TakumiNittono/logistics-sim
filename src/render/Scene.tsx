@@ -91,7 +91,7 @@ function SceneRoot() {
       <SlotBoxes />
       <StagingBoxes />
       <Parcels />
-      <Baked k={`${game.tables.map((t) => `${t.id}@${t.pos.x},${t.pos.z}`).join()}|${game.company.office}|${game.company.wms}`}>
+      <Baked k={`${game.tables.map((t) => `${t.id}@${t.pos.x},${t.pos.z}`).join()}|${game.company.office}|${game.company.wms}|${game.settings.putawayPlan}|${!!game.settings.officeAuto}`}>
         {game.tables.map((t) => (
           <PackTable key={t.id} id={t.id} x={t.pos.x} z={t.pos.z} />
         ))}
@@ -808,10 +808,26 @@ function Parcels() {
 function PackTable({ id, x, z }: { id: string; x: number; z: number }) {
   const select = useGame((s) => s.select)
   const boxRef = useRef<THREE.Mesh>(null)
+  const items = useRef<THREE.Group>(null)
+  const open = useRef<THREE.Group>(null)
+  const label = useRef<THREE.Mesh>(null)
+  // 梱包の進み具合で見た目を変える：商品を台に出して照合 → 箱を開けて詰める → 封をして送り状を貼る
   useFrame(() => {
     const g = useGame.getState().game
     const t = g?.tables.find((x) => x.id === id)
-    if (boxRef.current) boxRef.current.visible = !!t?.busyBy
+    let stage = t?.busyBy ? 1 : 0
+    if (g && t?.busyBy) {
+      const w = g.staff.find((x) => x.id === t.busyBy)
+      const st = w?.steps[w.stepIndex]
+      if (w && st?.kind === 'pack' && st.dur > 0) {
+        const f = (frame.simTime - (w.stepEndT - st.dur)) / st.dur
+        stage = f < 0.3 ? 1 : f < 0.75 ? 2 : 3
+      } else if (st?.kind === 'drop' || (st?.kind === 'walk' && w && w.stepIndex > 0 && w.steps[w.stepIndex - 1]?.kind === 'pack')) stage = 3
+    }
+    if (items.current) items.current.visible = stage === 1 || stage === 2
+    if (open.current) open.current.visible = stage === 2
+    if (boxRef.current) boxRef.current.visible = stage === 3
+    if (label.current) label.current.visible = stage === 3
   })
   return (
     <group
@@ -846,9 +862,40 @@ function PackTable({ id, x, z }: { id: string; x: number; z: number }) {
         <torusGeometry args={[0.07, 0.03, 6, 12]} />
         <meshStandardMaterial color="#c9b38a" />
       </mesh>
-      <mesh ref={boxRef} userData={{ live: true }} position={[0, 1.02, 0]} castShadow>
+      {/* ① 取ってきた商品を台に出して、1 個ずつ照合 */}
+      <group ref={items} userData={{ live: true }} visible={false}>
+        {[[-0.45, '#ef4444'], [-0.3, '#3b82f6'], [-0.15, '#22c55e']].map(([x, c]) => (
+          <mesh key={x as number} position={[x as number, 0.94, -0.15]} castShadow>
+            <boxGeometry args={[0.1, 0.12, 0.08]} />
+            <meshStandardMaterial color={c as string} />
+          </mesh>
+        ))}
+      </group>
+      {/* ② 箱を開けて詰めている（ふたが開いている） */}
+      <group ref={open} userData={{ live: true }} position={[0.05, 0.88, 0.05]} visible={false}>
+        <mesh position={[0, 0.12, 0]} castShadow>
+          <boxGeometry args={[0.42, 0.22, 0.34]} />
+          <meshStandardMaterial color="#e0b07c" />
+        </mesh>
+        <mesh position={[0, 0.235, 0]}>
+          <boxGeometry args={[0.38, 0.01, 0.3]} />
+          <meshStandardMaterial color="#8b6a3e" />
+        </mesh>
+        {[-1, 1].map((sgn) => (
+          <mesh key={sgn} position={[0, 0.3, sgn * 0.24]} rotation-x={sgn * 0.9}>
+            <boxGeometry args={[0.42, 0.01, 0.16]} />
+            <meshStandardMaterial color="#d6a46a" />
+          </mesh>
+        ))}
+      </group>
+      {/* ③ 封をして送り状を貼った箱 */}
+      <mesh ref={boxRef} userData={{ live: true }} position={[0, 1.02, 0]} castShadow visible={false}>
         <boxGeometry args={[0.42, 0.28, 0.34]} />
         <meshStandardMaterial color="#e0b07c" />
+      </mesh>
+      <mesh ref={label} userData={{ live: true }} position={[0, 1.165, 0.02]} rotation-x={-Math.PI / 2} visible={false}>
+        <planeGeometry args={[0.22, 0.14]} />
+        <meshStandardMaterial color="#ffffff" />
       </mesh>
     </group>
   )
@@ -924,7 +971,7 @@ function Office({ game }: { game: GameState }) {
         <boxGeometry args={[1.6, 0.9, 0.04]} />
         <meshStandardMaterial color="#f8fafc" />
       </mesh>
-      {game.company.wms === 'active' && <Clerk />}
+      {game.company.wms === 'active' && (game.settings.putawayPlan === 'office' || !!game.settings.officeAuto) && <Clerk />}
       {[-1, 1].map((dx) => (
         <group key={dx} position={[dx, 0, -0.3]}>
           <mesh position={[0, 0.74, 0]} castShadow receiveShadow>
@@ -1166,6 +1213,7 @@ function Person({ id }: { id: string }) {
   const legR = useRef<THREE.Mesh>(null)
   const carry = useRef<THREE.Mesh>(null)
   const scan = useRef<THREE.Mesh>(null)
+  const amr = useRef<THREE.Group>(null)
   const select = useGame((s) => s.select)
   const dir = useRef(0)
   useFrame((st) => {
@@ -1186,9 +1234,12 @@ function Person({ id }: { id: string }) {
       legL.current.rotation.x = p.moving ? Math.sin(ph) * 0.5 : 0
       legR.current.rotation.x = p.moving ? -Math.sin(ph) * 0.5 : 0
     }
-    if (carry.current) carry.current.visible = w.carrying > 0
+    if (carry.current) carry.current.visible = w.carrying > 0 && !w.amr
     if (scan.current) scan.current.visible = w.scanner
+    // ピッキングの運搬ロボット（AMR）：一緒にいる間は、横についてくる
+    if (amr.current) amr.current.visible = !!w.amr && w.state === 'busy'
   })
+  const robot = !!w0.robot
   return (
     <group
       ref={root}
@@ -1201,6 +1252,19 @@ function Person({ id }: { id: string }) {
         <circleGeometry args={[0.28, 16]} />
         <meshBasicMaterial color="#000" transparent opacity={0.12} depthWrite={false} />
       </mesh>
+      <group ref={amr} position={[0, 0, -0.7]} visible={false}>
+        <AmrCart />
+      </group>
+      {robot ? (
+        <group ref={body}>
+          <RobotBody />
+          <mesh ref={carry} position={[0, 1.0, 0.32]} castShadow>
+            <boxGeometry args={[0.36, 0.28, 0.3]} />
+            <meshStandardMaterial color={P.cardboard} />
+          </mesh>
+        </group>
+      ) : (
+      <>
       <mesh ref={legL} position={[-0.09, 0.42, 0]} castShadow>
         <boxGeometry args={[0.13, 0.5, 0.14]} />
         <meshStandardMaterial color={P.pants} />
@@ -1242,7 +1306,95 @@ function Person({ id }: { id: string }) {
           <meshStandardMaterial color="#111827" emissive="#ef4444" emissiveIntensity={0.6} />
         </mesh>
       </group>
+      </>
+      )}
     </group>
+  )
+}
+
+/** 人型ロボット（ロボ太）：金属の胴・光る目・アンテナ・足は車輪 */
+function RobotBody() {
+  return (
+    <>
+      <mesh position={[0, 0.12, 0]} castShadow>
+        <cylinderGeometry args={[0.24, 0.27, 0.2, 16]} />
+        <meshStandardMaterial color="#334155" metalness={0.5} roughness={0.4} />
+      </mesh>
+      <mesh position={[0, 0.48, 0]} castShadow>
+        <cylinderGeometry args={[0.07, 0.09, 0.5, 10]} />
+        <meshStandardMaterial color="#94a3b8" metalness={0.6} roughness={0.3} />
+      </mesh>
+      <mesh position={[0, 0.92, 0]} castShadow>
+        <boxGeometry args={[0.44, 0.5, 0.3]} />
+        <meshStandardMaterial color="#e2e8f0" metalness={0.4} roughness={0.35} />
+      </mesh>
+      <mesh position={[0, 0.95, 0.155]}>
+        <boxGeometry args={[0.2, 0.12, 0.01]} />
+        <meshStandardMaterial color="#0ea5e9" emissive="#0ea5e9" emissiveIntensity={0.8} />
+      </mesh>
+      {[-0.27, 0.27].map((x) => (
+        <mesh key={x} position={[x, 0.85, 0.05]} rotation-x={-0.6} castShadow>
+          <boxGeometry args={[0.08, 0.38, 0.08]} />
+          <meshStandardMaterial color="#94a3b8" metalness={0.6} />
+        </mesh>
+      ))}
+      <mesh position={[0, 1.35, 0]} castShadow>
+        <boxGeometry args={[0.32, 0.26, 0.28]} />
+        <meshStandardMaterial color="#e2e8f0" metalness={0.4} roughness={0.35} />
+      </mesh>
+      <mesh position={[0, 1.37, 0.145]}>
+        <boxGeometry args={[0.24, 0.07, 0.01]} />
+        <meshStandardMaterial color="#111827" emissive="#22d3ee" emissiveIntensity={1.2} />
+      </mesh>
+      <mesh position={[0, 1.57, 0]}>
+        <cylinderGeometry args={[0.012, 0.012, 0.18, 6]} />
+        <meshStandardMaterial color="#64748b" />
+      </mesh>
+      <mesh position={[0, 1.67, 0]}>
+        <sphereGeometry args={[0.04, 8, 8]} />
+        <meshStandardMaterial color="#ef4444" emissive="#ef4444" emissiveIntensity={1} />
+      </mesh>
+    </>
+  )
+}
+
+/** ピッキングの運搬ロボット（AMR）：自走する台に柱とコンテナ 2 段、上にタブレット（取る物と数が出る） */
+function AmrCart() {
+  return (
+    <>
+      <mesh position={[0, 0.15, 0]} castShadow>
+        <boxGeometry args={[0.55, 0.24, 0.65]} />
+        <meshStandardMaterial color="#1e293b" metalness={0.3} roughness={0.5} />
+      </mesh>
+      <mesh position={[0, 0.28, 0]}>
+        <boxGeometry args={[0.57, 0.03, 0.67]} />
+        <meshStandardMaterial color="#38bdf8" emissive="#38bdf8" emissiveIntensity={1} />
+      </mesh>
+      {[-0.22, 0.22].map((x) => (
+        <mesh key={x} position={[x, 0.85, -0.25]} castShadow>
+          <boxGeometry args={[0.04, 1.15, 0.04]} />
+          <meshStandardMaterial color="#cbd5e1" metalness={0.5} />
+        </mesh>
+      ))}
+      {[0.5, 0.95].map((y) => (
+        <mesh key={y} position={[0, y, 0]} castShadow>
+          <boxGeometry args={[0.46, 0.26, 0.5]} />
+          <meshStandardMaterial color="#f97316" roughness={0.6} />
+        </mesh>
+      ))}
+      <mesh position={[0, 1.45, -0.2]} rotation-x={-0.4}>
+        <boxGeometry args={[0.3, 0.2, 0.03]} />
+        <meshStandardMaterial color="#0f172a" emissive="#22c55e" emissiveIntensity={0.6} />
+      </mesh>
+      <mesh position={[0.22, 1.7, -0.25]}>
+        <cylinderGeometry args={[0.015, 0.015, 0.5, 6]} />
+        <meshStandardMaterial color="#94a3b8" />
+      </mesh>
+      <mesh position={[0.22, 1.98, -0.25]}>
+        <sphereGeometry args={[0.07, 10, 10]} />
+        <meshStandardMaterial color="#3b82f6" emissive="#3b82f6" emissiveIntensity={1.5} />
+      </mesh>
+    </>
   )
 }
 

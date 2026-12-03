@@ -78,6 +78,37 @@ export function dispatchWork(s: GameState): void {
       if (job.rackId) skip.add(`rack:${job.rackId}`)
     }
   }
+  // 仕事が見つからなかった人：なぜ手が空いているかを出す（「待機中」だけだと、本当に何もないのか分からない）
+  let why: string | null = null
+  for (const w of s.staff) {
+    if (w.state !== 'idle') continue
+    why ??= idleWhy(s, orders ?? [])
+    w.doing = why
+  }
+}
+
+/** WMS が仕事を渡す順番（上から順に探して、最初に見つかった仕事を渡す）。Task.rule の番号 */
+export const JOB_RULES = [
+  { name: '冷凍・冷蔵の山', why: '外に置ける時間が短い（冷凍 45 分・冷蔵 90 分）ので最優先' },
+  { name: '今日の集荷に乗せる注文', why: '集荷の時刻を過ぎると、今日出せない（締めが早い順 → 先に来た順）' },
+  { name: '指示された優先の作業', why: '社長・事務所が「先にやって」と出した作業（WMS 導入時の棚卸など）' },
+  { name: '入荷検品', why: '検品しないと在庫にならず、出荷にも使えない' },
+  { name: '棚入れ', why: '入荷場が空かないと、次のトラックを降ろせない' },
+  { name: '明日以降の注文', why: '手が空いたら先に進めておく' },
+  { name: '棚卸・配置替え・ラベル貼り', why: '急がない仕事。定時の中で手が空いた時だけ' },
+]
+
+/** 手待ちの理由 */
+function idleWhy(s: GameState, orders: Order[]): string {
+  const waiting = orders.filter((o) => o.status === 'waiting').length
+  const picking = s.tasks.filter((t) => t.type === 'pickpack' && t.status === 'active').length
+  if (waiting > 0 && picking >= s.tables.length + 1)
+    return `手待ち：注文 ${waiting} 件あるが、梱包台 ${s.tables.length} 台が埋まっている（ピッキングは台数＋1 人まで）→ 梱包台を増やせば動ける`
+  if (waiting > 0) return `手待ち：注文 ${waiting} 件あるが、今は取れない（ほかの人が同じ棚へ行っている）`
+  if (s.staging.some((l) => l.state === 'checked' && l.hold)) return '手待ち：入荷場の山は事務所の確認待ち'
+  if (s.staging.some((l) => l.state === 'checked')) return '手待ち：入荷場の山を入れる棚の空きがない'
+  const bo = s.orders.filter((o) => o.status === 'backorder').length
+  return `手待ち：今ある仕事は全部終わった（次の注文・入荷を待っている${bo ? `。欠品 ${bo} 件は在庫が入るまで出せない` : ''}）`
 }
 
 /** 今ある仕事（誰かが手をつけられるもの）があるか */
@@ -123,26 +154,26 @@ function findJob(s: GameState, w: Worker, orders: Order[], skip: Set<string> = n
   const cold = coldOn(s) ? s.staging.filter((l) => !l.ret && !skip.has(l.id) && s.skus[l.skuId]?.temp) : []
   if (cold.length > 0) {
     const u = cold.find((l) => l.state === 'unchecked')
-    if (u) return { id: `t${s.idSeq++}`, type: 'inspect', status: 'open', assignee: null, createdT: s.time, lotId: u.id, priority: 0 }
+    if (u) return { id: `t${s.idSeq++}`, type: 'inspect', status: 'open', assignee: null, createdT: s.time, lotId: u.id, priority: 0, rule: 0 }
     for (const lot of cold.filter((l) => l.state === 'checked' && !l.hold))
-      if (readyToPut(s, lot) && canPutaway(s, lot, w)) return { id: `t${s.idSeq++}`, type: 'putaway', status: 'open', assignee: null, createdT: s.time, lotId: lot.id, priority: 0 }
+      if (readyToPut(s, lot) && canPutaway(s, lot, w)) return { id: `t${s.idSeq++}`, type: 'putaway', status: 'open', assignee: null, createdT: s.time, lotId: lot.id, priority: 0, rule: 0 }
   }
   // 1. 今日の集荷に乗せる注文
   if (urgent.length > 0) {
     const t = pickpackTask(s, w, urgent, orders)
-    if (t) return t
+    if (t) return ((t.rule = 1), t)
   }
   // 2. 指示された優先の作業（WMS 導入時の棚卸など）
   const pri = s.tasks.find((t) => t.status === 'open' && t.priority <= 1 && !skip.has(t.id))
-  if (pri) return pri
+  if (pri) return ((pri.rule = 2), pri)
   // 3. 入荷検品
   const unchecked = s.staging.find((l) => l.state === 'unchecked' && !skip.has(l.id))
-  if (unchecked) return { id: `t${s.idSeq++}`, type: 'inspect', status: 'open', assignee: null, createdT: s.time, lotId: unchecked.id, priority: 3 }
+  if (unchecked) return { id: `t${s.idSeq++}`, type: 'inspect', status: 'open', assignee: null, createdT: s.time, lotId: unchecked.id, priority: 3, rule: 3 }
   // 4. 棚入れ
   for (const lot of s.staging.filter((l) => l.state === 'checked' && !l.hold && !skip.has(l.id))) {
     if (!readyToPut(s, lot)) continue
     if (canPutaway(s, lot, w))
-      return { id: `t${s.idSeq++}`, type: 'putaway', status: 'open', assignee: null, createdT: s.time, lotId: lot.id, priority: 4 }
+      return { id: `t${s.idSeq++}`, type: 'putaway', status: 'open', assignee: null, createdT: s.time, lotId: lot.id, priority: 4, rule: 4 }
     if (once(s, 'full', today)) {
       notify(s, '保管ラックがいっぱいで棚入れできません。ラックを増やしてください', 'bad')
       card(s, 'capacity')
@@ -151,11 +182,13 @@ function findJob(s: GameState, w: Worker, orders: Order[], skip: Set<string> = n
   // 5. 明日以降の注文
   if (orders.length > 0) {
     const t = pickpackTask(s, w, orders, orders)
-    if (t) return t
+    if (t) return ((t.rule = 5), t)
   }
   // 6. 棚卸・ラベル貼り（循環棚卸・AI の配置替えは、定時の中で手が空いた時だけ）
   const late = secOfDay(s.time) >= config.staff.shift.end
-  return s.tasks.filter((t) => t.status === 'open' && !skip.has(t.id) && !(late && (t.type === 'cycle' || t.type === 'relocate'))).sort((a, b) => a.priority - b.priority)[0] ?? null
+  const rest = s.tasks.filter((t) => t.status === 'open' && !skip.has(t.id) && !(late && (t.type === 'cycle' || t.type === 'relocate'))).sort((a, b) => a.priority - b.priority)[0] ?? null
+  if (rest) rest.rule = 6
+  return rest
 }
 
 /**

@@ -5,6 +5,7 @@
 import { orderById } from '../../sim/warehouse'
 import { fmtTime } from '../../sim/calendar'
 import { asnNo, itfOf, janOf, locCode, orderNo } from '../../sim/codes'
+import { outSteps } from '../../sim/orderflow'
 import type { GameState, Step, Tx, Worker } from '../../sim/types'
 import { Barcode } from '../Barcode'
 import { deviceOf, scanWord } from '../../sim/trace'
@@ -120,6 +121,7 @@ export function handyView(s: GameState, w: Worker): HandyView {
             { k: '注文', v: o ? orderNo(o.id) : '' },
             { k: '件数', v: `${orders.length}件` },
             { k: '状態', v: st.kind === 'wait' ? '梱包台の空き待ち' : st.kind === 'drop' ? '出荷場へ' : st.kind === 'pack' ? '検品・梱包中' : '梱包台へ移動', big: true },
+            ...(st.kind === 'pack' && o ? [{ k: '今', v: outSteps(s, o, 'pack', { task, w }).find((x) => x.state === 'now')?.label ?? '' }] : []),
           ],
           scan: st.kind === 'pack' && o ? { kind: 'ean13', value: janOf(o.lines[0].skuId), label: '商品のバーコード（出荷検品）' } : undefined,
           prompt: st.kind === 'wait' ? '梱包台が空くのを待っています' : st.kind === 'pack' ? '商品をスキャンして注文と照合 → 梱包 → 送り状を貼る' : '移動してください',

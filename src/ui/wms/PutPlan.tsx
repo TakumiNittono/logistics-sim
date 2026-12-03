@@ -7,7 +7,7 @@ import { useState } from 'react'
 import { asnNo, locCode } from '../../sim/codes'
 import { candidates, dateOf, planRows, suggest, zoneError, zoneName, zoneOk, type PlanRow } from '../../sim/cold'
 import { config } from '../../sim/config'
-import { fmtTime } from '../../sim/calendar'
+import { dayIndex, fmtTime } from '../../sim/calendar'
 import type { GameState, Zone } from '../../sim/types'
 import { useGame } from '../../game/store'
 import { Table } from './Grid'
@@ -25,9 +25,9 @@ export function PutPlan({ g, sel }: { g: GameState; sel?: string }) {
   const say = useGame((s) => s.say)
   const [only, setOnly] = useState<'all' | 'cold' | 'wait'>('all')
   // 冷凍・冷蔵（急ぎ）→ 指示待ち → 届いた順
-  const rank = (r: PlanRow) => (g.skus[r.skuId].temp ? 0 : 2) + (r.state === '指示待ち' && !r.plan.length ? 0 : 1)
+  const rank = (r: PlanRow) => (g.skus[r.skuId].temp ? 0 : 2) + (r.state === '空き棚なし' || (r.state === '指示待ち' && !r.plan.length) ? 0 : 1)
   const rows = planRows(g)
-    .filter((r) => (only === 'cold' ? !!g.skus[r.skuId].temp : only === 'wait' ? !r.plan.length && r.state !== '棚入れ中' : true))
+    .filter((r) => (only === 'cold' ? !!g.skus[r.skuId].temp : only === 'wait' ? !r.plan.length && (r.state === '指示待ち' || r.state === '空き棚なし') : true))
     .sort((a, b) => rank(a) - rank(b) || a.ib.arriveT - b.ib.arriveT)
   const [cur, setCur] = useState<string | null>(sel ?? null)
   const row = rows.find((r) => `${r.ib.id}|${r.skuId}` === cur) ?? null
@@ -49,8 +49,9 @@ export function PutPlan({ g, sel }: { g: GameState; sel?: string }) {
           <input type="radio" checked={mode === 'office'} onChange={() => setMode('office')} />
           事務所が指示する（指示が出るまで棚入れしない）
         </label>
-        <span className="ml-auto text-slate-500">指示待ち {rows.filter((r) => r.state === '指示待ち' && !r.plan.length).length} 件・全 {rows.length} 行</span>
+        <span className="ml-auto text-slate-500">{mode === 'office' ? `指示待ち ${rows.filter((r) => r.state === '指示待ち' && !r.plan.length).length} 件・` : ''}全 {rows.length} 行</span>
       </div>
+      <Full g={g} rows={rows} />
       <p className="text-[11px] leading-relaxed text-slate-500">
         流れ：① 事務所が入荷予定（ASN）を見て棚を決める（届く前でもよい）→ ② 作業員が検品（品温・期限・破損）→ ③ ハンディに「指示ロケ」が出る → ④ その棚へ運び、棚番を読んで「ここに置いた」と確定。指示の棚が埋まっていたら、その場で置き場を変えて実際の棚を登録します。
         {mode === 'office' && ` 指示がないまま ${30} 分（冷凍・冷蔵は 10 分）たつと、事務員が WMS の提案のまま出します。`}
@@ -94,12 +95,31 @@ export function PutPlan({ g, sel }: { g: GameState; sel?: string }) {
   )
 }
 
+/** 空き棚がない温度帯があれば、いちばん上に理由と打つ手を出す */
+function Full({ g, rows }: { g: GameState; rows: PlanRow[] }) {
+  const stuck = rows.filter((r) => r.state === '空き棚なし')
+  if (stuck.length === 0) return null
+  const zones = [...new Set(stuck.map((r) => zoneName(g.skus[r.skuId].temp)))]
+  return (
+    <div className="rounded border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+      <b>{zones.join('・')}の空き棚がありません。</b> {stuck.length} 行の商品は、棚に入れられず入荷場で待っています（このままだと出荷もできません）。
+      <br />
+      打つ手：建設・設備で{zones.includes('常温') ? 'ラックを足す／倉庫を借り増す／奥に増築する' : '冷凍冷蔵庫をもう 1 つ建てる'}。または、動かない在庫を荷主に引き取ってもらう。
+    </div>
+  )
+}
+
+/** 届く時刻。今日でなければ日付も */
+const when = (g: GameState, t: number) => `${dayIndex(t) !== dayIndex(g.time) ? `${dateOf(dayIndex(t))} ` : ''}${fmtTime(t)}`
+
 function StateCell({ g, r }: { g: GameState; r: PlanRow }) {
-  const tone = r.state === '指示待ち' ? 'text-amber-700 font-bold' : r.state === '到着前' ? 'text-slate-500' : 'text-sky-800'
+  const wmsMode = g.settings.putawayPlan !== 'office'
+  const label = r.state === '指示待ち' && wmsMode ? '棚入れ待ち' : r.state
+  const tone = r.state === '空き棚なし' ? 'text-rose-600 font-bold' : r.state === '指示待ち' && !wmsMode ? 'text-amber-700 font-bold' : r.state === '到着前' ? 'text-slate-500' : 'text-sky-800'
   return (
     <span className={tone}>
-      {r.state}
-      {r.state === '到着前' && <span className="text-[10px] text-slate-400">（{fmtTime(r.ib.arriveT)}）</span>}
+      {label}
+      {r.state === '到着前' && <span className="text-[10px] text-slate-400">（{when(g, r.ib.arriveT)}）</span>}
       {g.skus[r.skuId].temp && r.state !== '到着前' && <span className="ml-1 text-[10px] text-indigo-600">急ぎ</span>}
     </span>
   )
@@ -143,6 +163,11 @@ function Detail({ g, r }: { g: GameState; r: PlanRow }) {
       {T && (
         <div className="rounded bg-indigo-50 px-2 py-1 text-[11px] text-indigo-900">
           {zoneName(sku.temp)}品：{T.label}の棚だけ。荷下ろしから {T.outMin} 分以内に庫内へ。検品で品温を測り、{sku.expInCode === false ? '期限は箱の印字を見て手で入力' : '期限はバーコード（GS1-128 の (17)）から読む'}。
+        </div>
+      )}
+      {!cands.some((c) => !c.block) && (
+        <div className="rounded bg-rose-50 px-2 py-1 text-[11px] text-rose-800">
+          {zoneName(sku.temp)}の棚に空きがありません。この商品は入荷場で待ちます（下は温度帯が違うので入れられない棚です）。
         </div>
       )}
       <div className="flex flex-wrap items-center gap-2">

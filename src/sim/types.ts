@@ -327,6 +327,8 @@ export type Task = {
   fromSlotId?: string
   /** ピッキングの方式（その作業を始めた時の設定） */
   method?: PickMethod
+  /** WMS がどのルールでこの仕事を渡したか（0〜6・JOB_RULES の番号。ADR-0062） */
+  rule?: number
 }
 
 /** ピッキングの方式：1 件ずつ／まとめ取り（仕切りカートで注文ごとに取る）／トータル（商品ごとに合計で取って、梱包台で種まき） */

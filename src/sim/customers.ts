@@ -199,6 +199,12 @@ export const noExpiry = (name: string): boolean => NO_EXPIRY.has(name.replace(/ 
 
 /** 前の版のセーブ：期限のないはずの商品（包丁など）に付いていた期限を外す */
 export function dropWrongExpiry(s: GameState): void {
+  // 期限のない商品の棚に、前に入っていた食品の期限が残っていたら外す（その期限で「出せない」と判断され、欠品のままになっていた）
+  for (const sl of Object.values(s.slots)) if (sl.skuId && !s.skus[sl.skuId]?.shelfDays && (sl.exp != null || sl.exp2 != null)) {
+    sl.exp = null
+    sl.expQty = 0
+    sl.exp2 = null
+  }
   const bad = new Set(Object.values(s.skus).filter((k) => k.shelfDays && noExpiry(k.name)).map((k) => k.id))
   if (bad.size === 0) return
   for (const id of bad) delete s.skus[id].shelfDays

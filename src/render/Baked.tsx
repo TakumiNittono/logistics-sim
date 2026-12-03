@@ -22,7 +22,7 @@ export function Baked({ k, children }: { k: string; children: React.ReactNode })
     const hidden: THREE.Mesh[] = []
     from.traverse((o) => {
       const m = o as THREE.Mesh
-      if (!m.isMesh || (m as unknown as THREE.InstancedMesh).isInstancedMesh || m.userData.live) return
+      if (!m.isMesh || (m as unknown as THREE.InstancedMesh).isInstancedMesh || m.userData.live || m.parent?.userData.live) return
       const mat = m.material as THREE.MeshStandardMaterial
       if (!mat.isMeshStandardMaterial || mat.map || mat.transparent) return
       const key = [mat.color.getHex(), mat.roughness, mat.metalness, mat.flatShading, mat.emissive.getHex(), mat.emissiveIntensity, m.castShadow, m.receiveShadow].join()

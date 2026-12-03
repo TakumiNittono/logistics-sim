@@ -2,6 +2,7 @@
  * 止めている時の吹き出し（止めて中を見る）。位置は 3D 側（TagProjector）が計算して tagStore に入れる。
  * 人：名前・今していること・直前に読んだバーコード。トラック：何の車か・何をしているか。
  */
+import { doingNow } from '../sim/orderflow'
 import { create } from 'zustand'
 import { useGame } from '../game/store'
 import type { Tx } from '../sim/types'
@@ -52,7 +53,7 @@ export function SceneTags() {
             <b>
               {DEVICE[deviceOf(g, w)].icon} {w.name}
             </b>
-            <div className="truncate">{w.state === 'busy' ? w.doing : { idle: '待機中', lunch: '休憩中', away: '移動中', off: '', sales: '外出中', busy: '' }[w.state]}</div>
+            <div className="truncate">{w.state === 'busy' || w.state === 'idle' ? doingNow(g, w) : { idle: '', lunch: '休憩中', away: '移動中', off: '', sales: '外出中', busy: '' }[w.state]}</div>
             {fresh && last && (
               <div className={`truncate font-mono ${last.ok === false ? 'text-rose-600' : hot ? '' : 'text-emerald-700'}`}>
                 {scanWord(last)} {last.code ?? last.text.slice(0, 18)}

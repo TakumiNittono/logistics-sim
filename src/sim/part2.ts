@@ -189,6 +189,12 @@ export function shippable(s: GameState, sl: Slot, o: Order): boolean {
  * 必ず actual を増やす前に呼ぶ。
  */
 export function mergeExp(sl: Slot, exp: number | undefined | null, qty: number): void {
+  // 空の棚に入れる時は、前に入っていた物の期限を消す（棚が空いた時に、入荷予定があって消し忘れていた）
+  if (sl.actual <= 0) {
+    sl.exp = null
+    sl.expQty = 0
+    sl.exp2 = null
+  }
   if (exp === undefined || exp === null) return
   const cur = sl.exp
   if (sl.actual <= 0 || cur === undefined || cur === null) {

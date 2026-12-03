@@ -3,10 +3,12 @@
  * 読むだけで、シミュレーションの結果は変えない。
  */
 import { fmtDate, fmtTime, secOfDay } from './calendar'
-import { asnNo } from './codes'
+import { asnNo, carrierOf } from './codes'
 import { pickupSec } from './flow'
 import type { GameState, Order, Step, Task, Worker } from './types'
 import { slotList } from './warehouse'
+import { has } from './wms'
+import { shippable } from './part2'
 
 export type Phase = 'waiting' | 'alloc' | 'pick' | 'table' | 'pack' | 'carry' | 'packed' | 'shipped' | 'backorder' | 'hold' | 'stop'
 
@@ -66,17 +68,23 @@ export function phaseOf(o: Order, job?: Job, office = false): Phase {
 }
 
 /** 在庫の内訳（なぜ欠品か・いつ解けるか） */
-export type Short = { skuId: string; name: string; need: number; free: number; staging: number; next?: { no: string; t: number; qty: number } }
+export type Short = { skuId: string; name: string; need: number; free: number; /** 期限のルールで出せる分 */ ok: number; staging: number; next?: { no: string; t: number; qty: number } }
 export function shortages(s: GameState, o: Order): Short[] {
   return o.lines.map((l) => {
     let free = 0
-    for (const x of slotList(s)) if (x.bookSkuId === l.skuId && !x.hold) free += Math.max(0, x.book - x.outgoing)
+    let ok = 0
+    const fefo = has(s, 'lot')
+    for (const x of slotList(s)) if (x.bookSkuId === l.skuId && !x.hold) {
+      const n = Math.max(0, x.book - x.outgoing)
+      free += n
+      if (!fefo || shippable(s, x, o)) ok += n
+    }
     const staging = s.staging.filter((x) => x.skuId === l.skuId).reduce((a, x) => a + (x.book ?? 0), 0)
     const ib = s.inbounds
       .filter((i) => i.status === 'scheduled' && i.lines.some((x) => x.skuId === l.skuId))
       .sort((a, b) => a.arriveT - b.arriveT)[0]
     return {
-      skuId: l.skuId, name: s.skus[l.skuId]?.name ?? l.skuId, need: l.qty, free, staging,
+      skuId: l.skuId, name: s.skus[l.skuId]?.name ?? l.skuId, need: l.qty, free, ok, staging,
       next: ib && { no: asnNo(ib.id), t: ib.arriveT, qty: ib.lines.filter((x) => x.skuId === l.skuId).reduce((a, x) => a + x.declared, 0) },
     }
   })
@@ -111,11 +119,72 @@ export function whyHere(s: GameState, o: Order, p: Phase, job?: Job): { why: str
   if (p === 'shipped') return { why: '運送会社に渡しました', next: 'お客さんに届きます。荷主には出荷確定のデータ（追跡番号つき）を送りました' }
   if (p === 'hold') return { why: '住所の不備などで、運送会社のシステムが送り状を受け付けません', next: '事務所が「要対応」で直すと、集荷に積めます' }
   if (p === 'stop') return { why: '出荷取消の指示が出ました', next: '梱包台で止めて、商品を棚入れ待ちに戻します' }
-  const bad = shortages(s, o).filter((x) => x.free < x.need)
+  const all = shortages(s, o)
+  const old = all.filter((x) => x.free >= x.need && x.ok < x.need)
+  const bad = all.filter((x) => x.free < x.need)
+  if (bad.length === 0 && old.length) {
+    const b = old[0]
+    return {
+      why: `${b.name} は棚に ${b.free} 個あるが、期限が近くて出せない（${o.b2b ? '法人は納品期限 1/3 ルール' : 'お客さんに届く時に期限が短すぎる'}）。出せるのは ${b.ok} 個`,
+      next: '新しい期限の物が入荷すれば出せます。急ぐなら「要対応 → 引当できない注文」で荷主に急ぎの入荷を頼みます',
+    }
+  }
   if (bad.length === 0) return { why: '在庫は足りています', next: '次の見直し（毎朝・棚入れの時）で引当待ちに戻ります' }
   const b = bad[0]
   return {
     why: `${b.name} が足りません（必要 ${b.need}・使える在庫 ${b.free}）。${bad.some((x) => x.staging > 0) ? '入荷場には届いていて、棚入れ待ちです＝倉庫の作業待ち' : '倉庫に物がありません＝荷主の入荷待ち'}`,
     next: b.staging > 0 ? '棚に入れば、引当待ちに戻ります' : b.next ? `${b.next.no}（${fmtDate(b.next.t)} ${fmtTime(b.next.t)} 着・${b.next.qty}個）が入れば出せます` : '入荷予定がまだありません。荷主に補充の予定を聞きます',
   }
+}
+
+// ───────── 梱包 → 出荷の細かい手順（ADR-0062。見るだけ：梱包の 1 手順の進み具合を、本物の作業の順に割り当てる） ─────────
+
+export type SubStep = { label: string; state: 'done' | 'now' | 'todo'; bad?: boolean }
+
+export function outSteps(s: GameState, o: Order, p: Phase, job?: Job): SubStep[] {
+  const w = job?.w
+  const scan = has(s, 'shipScan') && !!w?.scanner
+  const cold = o.lines.some((l) => s.skus[l.skuId]?.temp)
+  const car = carrierOf(o)
+  const pack = [
+    scan ? '商品を 1 個ずつスキャンして、注文と照合（出荷検品）' : '商品を目で見て、注文と照合（出荷検品）',
+    o.b2b ? 'ケースのまま、まとめて台に載せる' : '商品の大きさに合う箱を選び、緩衝材と一緒に詰める',
+    o.b2b ? '納品書・出荷案内を付ける' : '納品明細書を入れる',
+    ...(cold ? ['保冷剤を入れて、クール便のシールを貼る'] : []),
+    has(s, 'shipLabel') ? '封をして、WMS が印刷した送り状を貼る（ここで追跡番号が決まる）' : '封をして、送り状を手で書いて貼る',
+  ]
+  const all = [
+    '取った物を梱包台に置く',
+    ...pack,
+    `出荷場の「${car.name}」の置き場へ運ぶ`,
+    `集荷 ${fmtTime(pickupSec(s, Math.floor(s.time / 86400)))}：ドライバーが個数を数えて積む`,
+    'WMS が出荷確定のデータ（追跡番号つき）を荷主へ送る',
+  ]
+  const n = all.length
+  let at: number
+  if (p === 'table' || p === 'stop') at = 0
+  else if (p === 'pack') {
+    const st = w?.steps[w.stepIndex]
+    const f = st && st.dur > 0 ? Math.min(0.999, Math.max(0, (s.time - (w!.stepEndT - st.dur)) / st.dur)) : 0
+    at = 1 + Math.floor(f * pack.length)
+  } else if (p === 'carry') at = n - 3
+  else if (p === 'hold') at = n - 4
+  else if (p === 'packed') at = n - 2
+  else if (p === 'shipped') at = n
+  else return []
+  return all.map((label, i) => ({ label, state: i < at ? 'done' : i === at ? 'now' : 'todo', bad: p === 'hold' && i === at }))
+}
+
+/** 今していること（梱包中は、梱包のどの手順か。手が空いている人は、その理由） */
+export function doingNow(s: GameState, w: Worker): string {
+  const st = w.steps[w.stepIndex]
+  if (w.state === 'busy' && st?.kind === 'pack' && st.orderId) {
+    const o = s.orders.find((x) => x.id === st.orderId)
+    const task = w.taskId ? s.tasks.find((t) => t.id === w.taskId) : undefined
+    if (o && task) {
+      const now = outSteps(s, o, 'pack', { task, w }).find((x) => x.state === 'now')
+      if (now) return `梱包：${now.label}`
+    }
+  }
+  return w.doing
 }

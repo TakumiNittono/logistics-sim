@@ -6,7 +6,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { fmtDate, fmtTime } from '../../sim/calendar'
 import { asnNo, carrierOf, fmtTracking, gs1Text, itfOf, janOf, locCode, lotNo, orderNo, trackingNo } from '../../sim/codes'
 import { DEVICE, SYS, deviceOf } from '../../sim/trace'
-import type { GameState, Order, ShippedRecord, Slot, SysId, Tx, TxKind } from '../../sim/types'
+import type { GameState, Order, ShippedRecord, Slot, SysId, TaskType, Tx, TxKind, Worker } from '../../sim/types'
+import { JOB_RULES } from '../../sim/work'
+import { doingNow } from '../../sim/orderflow'
 import { useGame } from '../../game/store'
 import { slotList } from '../../sim/warehouse'
 import { Barcode } from '../Barcode'
@@ -731,20 +733,52 @@ function Outbound({ g, client }: { g: GameState; client: string | null }) {
 
 // ───────────── 作業進捗 ─────────────
 
+const TASK_NAME: Record<TaskType, string> = { inspect: '入荷検品', putaway: '棚入れ', pickpack: 'ピッキング→梱包', stocktake: '棚卸', labels: 'ラベル貼り', master: 'マスタ登録', cycle: '循環棚卸', relocate: '配置替え' }
+
 function Work({ g, sel }: { g: GameState; sel?: string }) {
   const open = useGame((s) => s.openScreen)
   const staff = g.staff.filter((w) => w.firedT === null)
   const w = staff.find((x) => x.id === sel) ?? staff[0]
   const last = w ? [...(g.txlog ?? [])].reverse().find((t) => t.who === w.name) : undefined
   const mine = w ? (g.txlog ?? []).filter((t) => t.who === w.name).slice(-12).reverse() : []
+  const taskOf = (x: Worker) => (x.taskId ? g.tasks.find((t) => t.id === x.taskId) : undefined)
+  const onRule = (i: number) => staff.filter((x) => taskOf(x)?.rule === i).length
+  const idle = staff.filter((x) => x.state === 'idle').length
   return (
     <div className="grid grid-cols-[1.3fr_1fr] gap-4">
-      <Table
-        head={['作業員', '端末', '状態', '今していること']}
-        rows={staff.map((x) => [x.name, `${DEVICE[deviceOf(g, x)].icon} ${DEVICE[deviceOf(g, x)].label}`, { off: '退勤', idle: '待機', busy: '作業中', lunch: '休憩', sales: '外出', away: '移動' }[x.state], <span className="text-slate-600">{x.doing}</span>])}
-        onRow={(i) => open('work', staff[i].id)}
-        active={w ? staff.indexOf(w) : undefined}
-      />
+      <div className="space-y-2">
+        <div className="rounded border border-slate-300 bg-white p-2 text-[11px]">
+          <b>WMS の仕事の渡し方</b>
+          <span className="ml-2 text-slate-500">手が空いた人に、上から順に探して最初に見つかった仕事をハンディに送る</span>
+          <ol className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5">
+            {JOB_RULES.map((r, i) => (
+              <li key={r.name} title={r.why}>
+                <span className="font-mono text-slate-400">{'①②③④⑤⑥⑦'[i]}</span> {r.name}
+                <span className={`ml-1 ${onRule(i) ? 'font-bold text-sky-700' : 'text-slate-300'}`}>{onRule(i)} 人</span>
+              </li>
+            ))}
+            <li>
+              <span className="text-slate-400">－</span> 仕事なし（手待ち）<span className={`ml-1 ${idle ? 'font-bold text-amber-700' : 'text-slate-300'}`}>{idle} 人</span>
+            </li>
+          </ol>
+        </div>
+        <Table
+          head={['作業員', '端末', '仕事', 'WMS が渡した理由', '今していること']}
+          rows={staff.map((x) => {
+            const tk = taskOf(x)
+            const r = tk?.rule !== undefined ? JOB_RULES[tk.rule] : undefined
+            return [
+              x.name,
+              `${DEVICE[deviceOf(g, x)].icon} ${DEVICE[deviceOf(g, x)].label}`,
+              tk ? TASK_NAME[tk.type] : { off: '退勤', idle: '手待ち', busy: '—', lunch: '休憩', sales: '外出', away: '移動' }[x.state],
+              r ? <span title={r.why}>{'①②③④⑤⑥⑦'[tk!.rule!]} {r.name}</span> : '',
+              <span className="text-slate-600">{doingNow(g, x)}</span>,
+            ]
+          })}
+          onRow={(i) => open('work', staff[i].id)}
+          active={w ? staff.indexOf(w) : undefined}
+        />
+      </div>
       {w && (
         <div className="space-y-3">
           <Handy s={g} w={w} last={last} />

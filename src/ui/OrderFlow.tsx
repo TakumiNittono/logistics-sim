@@ -3,7 +3,7 @@
  */
 import { fmtDate, fmtTime } from '../sim/calendar'
 import { orderNo } from '../sim/codes'
-import { FLOW, PHASE, STUCK, jobsByOrder, phaseOf, shortages, whyHere } from '../sim/orderflow'
+import { FLOW, PHASE, STUCK, jobsByOrder, outSteps, phaseOf, shortages, whyHere } from '../sim/orderflow'
 import { SYS } from '../sim/trace'
 import type { GameState, Order } from '../sim/types'
 
@@ -21,6 +21,7 @@ export function OrderFlow({ g, o, office = false }: { g: GameState; o: Order; of
   const rest = w ? w.steps.length - w.stepIndex - steps.length : 0
   let t = w?.stepEndT ?? 0
   const data = (g.txlog ?? []).filter((x) => x.ref === o.id).slice(-8)
+  const out = outSteps(g, o, p, job)
   return (
     <div className="space-y-2 text-xs">
       <div className="flex gap-0.5">
@@ -81,6 +82,18 @@ export function OrderFlow({ g, o, office = false }: { g: GameState; o: Order; of
             ))}
           </tbody>
         </table>
+      )}
+      {out.length > 0 && !blind && (
+        <div className="rounded bg-white p-2 ring-1 ring-slate-200">
+          <b>梱包 → 出荷の手順</b>
+          <ol className="mt-1 space-y-0.5">
+            {out.map((x, i) => (
+              <li key={i} className={`rounded px-1 ${x.state === 'now' ? (x.bad ? 'bg-rose-100 font-bold text-rose-700' : 'bg-amber-100 font-bold') : x.state === 'done' ? 'text-emerald-700' : 'text-slate-400'}`}>
+                {x.state === 'done' ? '✔' : x.state === 'now' ? '▶' : '・'} {x.label}
+              </li>
+            ))}
+          </ol>
+        </div>
       )}
       {steps.length > 0 && (
         <div className="rounded bg-white p-2 ring-1 ring-slate-200">
