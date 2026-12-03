@@ -14,6 +14,8 @@ import { kpiView, wmsCompare } from '../sim/reports'
 import { quickSave, useGame, type Panel } from '../game/store'
 import { frame } from '../game/clock'
 import { Btn, Term, pct, yen } from './common'
+import { ViewerSwitch } from './Roles'
+import { title, unseenItems } from '../sim/office'
 
 export function TopBar() {
   const g = useGame((s) => s.game)!
@@ -51,9 +53,9 @@ export function TopBar() {
     return () => window.removeEventListener('keydown', onKey)
   }, [setSpeed, speeds])
   return (
-    <div className="glass pointer-events-auto absolute left-3 right-3 top-3 z-20 flex items-center gap-4 rounded-2xl px-4 py-2 shadow-lg ring-1 ring-slate-200">
-      <div className="min-w-[150px]">
-        <div className="text-[11px] text-slate-500">
+    <div className="glass pointer-events-auto absolute left-3 right-3 top-3 z-20 flex items-center gap-3 rounded-2xl px-4 py-2 shadow-lg ring-1 ring-slate-200">
+      <div className="min-w-[150px] max-w-[330px] shrink">
+        <div className="truncate text-[11px] text-slate-500">
           {g.company.name}・{yearsPlayed(g) + 1}年目・時代「{ERAS[eraOf(g) - 1].name}」・Stage {g.progress.stage} {STAGE_NAMES[g.progress.stage]}
         </div>
         <div className="num text-lg font-black">
@@ -67,9 +69,10 @@ export function TopBar() {
       <Metric label="人数" value={`${staff}人`} />
       <Metric label="梱包資材" value={`${g.company.boxes}箱`} tone={g.company.boxes < 20 ? 'warn' : undefined} />
       <div className="ml-auto flex items-center gap-1">
+        <ViewerSwitch />
         <button
           onClick={() => void quickSave()}
-          className="mr-2 h-9 rounded-lg bg-emerald-600 px-3 text-sm font-bold text-white shadow transition hover:bg-emerald-700"
+          className="mr-2 h-9 whitespace-nowrap rounded-lg bg-emerald-600 px-3 text-sm font-bold text-white shadow transition hover:bg-emerald-700"
           title="今の状態を保存（⌘S / Ctrl+S）。タイトルの「続きから」で再開できます"
         >
           💾 保存
@@ -92,7 +95,7 @@ export function TopBar() {
 function Metric({ label, value, tone }: { label: React.ReactNode; value: string; tone?: 'good' | 'bad' | 'warn' }) {
   const c = tone === 'good' ? 'text-emerald-700' : tone === 'bad' ? 'text-rose-600' : tone === 'warn' ? 'text-amber-600' : 'text-slate-800'
   return (
-    <div>
+    <div className="whitespace-nowrap">
       <div className="text-[11px] text-slate-500">{label}</div>
       <div className={`num text-base font-bold ${c}`}>{value}</div>
     </div>
@@ -307,6 +310,49 @@ export function CardModal() {
         <div className="mt-4 flex items-center justify-between">
           <span className="text-xs text-slate-400">あと {g.progress.cardQueue.length - 1} 枚</span>
           <Btn onClick={() => command({ type: 'ackCard' })}>なるほど</Btn>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** 事務所に仕事が来た（WMS の例外処理）。見るまで時間を止める */
+export function OfficeModal() {
+  const g = useGame((s) => s.game)!
+  useGame((s) => s.version)
+  const command = useGame((s) => s.command)
+  const open = useGame((s) => s.openScreen)
+  const items = unseenItems(g)
+  if (items.length === 0 || g.phase !== 'running' || (g.settings.pauseOnCard && g.progress.cardQueue.length > 0)) return null
+  return (
+    <div className="pointer-events-auto absolute bottom-24 left-1/2 z-30 w-[560px] -translate-x-1/2">
+      <div className="rise rounded-2xl bg-white p-5 shadow-2xl ring-2 ring-sky-400">
+        <div className="mb-1 flex items-center gap-2 text-xs font-bold text-sky-700">
+          <span className="rounded bg-sky-100 px-1.5 py-0.5">🗂️ 事務所に仕事</span>
+          <span className="text-slate-400">（見るまで時間が止まっています）</span>
+        </div>
+        {items.slice(0, 3).map((it) => (
+          <div key={it.id} className="text-[15px] font-bold text-slate-800">
+            {title(g, it)}
+          </div>
+        ))}
+        {items.length > 3 && <div className="text-xs text-slate-500">ほか {items.length - 3} 件</div>}
+        <p className="mt-2 text-sm text-slate-600">WMS の事務所の仕事は、流れが止まった時に来ます。どう対応するかで、遅れ・誤出荷・荷主の満足度が変わります。</p>
+        <div className="mt-4 flex items-center justify-end gap-2">
+          <Btn kind="ghost" small onClick={() => command({ type: 'setting', key: 'officeAuto', value: true })}>
+            事務員に任せる
+          </Btn>
+          <Btn kind="ghost" small onClick={() => command({ type: 'officeSeen' })}>
+            あとで
+          </Btn>
+          <Btn
+            onClick={() => {
+              command({ type: 'officeSeen' })
+              open('tasks')
+            }}
+          >
+            見る（要対応）
+          </Btn>
         </div>
       </div>
     </div>

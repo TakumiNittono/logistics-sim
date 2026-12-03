@@ -11,6 +11,7 @@ import type { GameState, Rack as RackT, Worker } from '../sim/types'
 import { BAY, BAYS, DEPTH, LEVEL_Y, parcelCell, pointOnPath, stagingCell } from '../sim/warehouse'
 import { useGame } from '../game/store'
 import { frame } from '../game/clock'
+import { tagStore } from '../ui/SceneTags'
 import { PALETTE as P, labelTexture, mix, truckPose } from './util'
 
 export function GameCanvas() {
@@ -82,6 +83,7 @@ function SceneRoot() {
       <Trucks />
       <Placement />
       <Selected />
+      <TagProjector />
     </>
   )
 }
@@ -1112,4 +1114,40 @@ function Selected() {
       <meshBasicMaterial color="#facc15" transparent opacity={0.85} depthWrite={false} />
     </mesh>
   )
+}
+
+/**
+ * 止めている時の吹き出しの位置（止めて中を見る）。3D の中に DOM を置くと、画面を閉じる時に外れなくなるので、
+ * ここでは「画面のどこに出すか」だけを計算し、吹き出しは普通の画面の層（ui/SceneTags）が描く。
+ */
+function TagProjector() {
+  const v = useMemo(() => new THREE.Vector3(), [])
+  useFrame(({ camera, size }) => {
+    const st = useGame.getState()
+    const g = st.game
+    if (!g || st.speed !== 0 || st.viewer.kind !== 'owner') {
+      if (tagStore.getState().pos.length) tagStore.setState({ pos: [] })
+      return
+    }
+    const out: { id: string; kind: 'worker' | 'truck'; x: number; y: number }[] = []
+    const put = (id: string, kind: 'worker' | 'truck', x: number, y: number, z: number) => {
+      v.set(x, y, z).project(camera)
+      if (v.z > 1 || v.x < -1.1 || v.x > 1.1 || v.y < -1.1 || v.y > 1.1) return
+      out.push({ id, kind, x: Math.round(((v.x + 1) / 2) * size.width), y: Math.round(((1 - v.y) / 2) * size.height) })
+    }
+    for (const w of g.staff) {
+      if (w.firedT !== null || w.state === 'off' || (w.state === 'sales' && (!w.move || g.time >= w.move.t1))) continue
+      const p = workerPos(w, frame.simTime)
+      put(w.id, 'worker', p.x, 2.0, p.z)
+    }
+    for (const t of g.trucks) {
+      if (g.time < t.arriveT || g.time > t.leaveT) continue
+      const p = truckPose(g, t, frame.simTime)
+      if (p.visible) put(t.id, 'truck', p.x, 3.3, p.z)
+    }
+    const prev = tagStore.getState().pos
+    const same = prev.length === out.length && prev.every((p, i) => p.id === out[i].id && Math.abs(p.x - out[i].x) < 1 && Math.abs(p.y - out[i].y) < 1)
+    if (!same) tagStore.setState({ pos: out })
+  })
+  return null
 }

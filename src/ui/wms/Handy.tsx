@@ -6,6 +6,7 @@ import { fmtTime } from '../../sim/calendar'
 import { asnNo, itfOf, janOf, locCode, orderNo } from '../../sim/codes'
 import type { GameState, Step, Tx, Worker } from '../../sim/types'
 import { Barcode } from '../Barcode'
+import { scanWord } from '../../sim/trace'
 
 export type HandyView = {
   title: string
@@ -163,7 +164,7 @@ export function Handy({ s, w, last }: { s: GameState; w: Worker; last?: Tx }) {
       </div>
       {last && (
         <div className={`mt-2 rounded-md px-2 py-1 text-[10px] ${last.ok === false ? 'bg-rose-600 text-white' : 'bg-emerald-600 text-white'}`}>
-          {last.ok === false ? 'ブブー ' : 'ピッ ✓ '}
+          {scanWord(last)}{' '}
           {fmtTime(last.t)} {last.text.slice(0, 60)}
         </div>
       )}

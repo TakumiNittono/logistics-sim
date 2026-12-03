@@ -84,6 +84,24 @@ test('会社を設立して、最初の入金まで遊べる', async ({ page }) 
   await page.getByRole('button', { name: '借入・資金調達' }).click()
   await expect(page.getByText('社長からの借入')).toBeVisible()
 
+  // 止めると「中を見る」画面になり、コマ送りで記録 1 件ずつ進められる
+  await page.keyboard.press('Escape')
+  await page.locator('button[title^="一時停止"]').click()
+  await expect(page.getByText('止めて中を見ています')).toBeVisible()
+  const t0 = (await game(page)).time
+  await page.getByRole('button', { name: /次の記録まで/ }).click()
+  await expect.poll(async () => (await game(page)).time).toBeGreaterThan(t0)
+  await page.getByRole('button', { name: /いまどこに何がある/ }).click()
+  await expect(page.getByText('入荷の流れ（荷主 → 棚）')).toBeVisible()
+  // 見ている人を事務所に → WMS の PC 画面（時間分析は権限なし）→ ログアウトで社長に戻る
+  await page.getByRole('button', { name: '見ている人' }).click()
+  await page.getByRole('button', { name: /事務所・出荷担当/ }).first().click()
+  await page.getByRole('button', { name: '作業時間分析' }).click()
+  await expect(page.getByText('権限エラー（E-403）')).toBeVisible()
+  await page.getByRole('button', { name: 'ログアウト' }).click()
+  await expect(page.getByText('止めて中を見ています')).toBeVisible()
+  await page.getByRole('button', { name: /再開（スペース）/ }).click()
+
   // 保存 → タイトルへ → 読み込み
   await menu(page, /システム/).click()
   await page.getByRole('button', { name: '保存・読み込み' }).click()

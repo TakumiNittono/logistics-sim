@@ -39,7 +39,6 @@ export function newWorker(s: GameState, kind: WorkerKind, name: string, activeFr
     firedT: null,
     scanner: false,
     pendingSales: false,
-    morale: 72,
   }
 }
 

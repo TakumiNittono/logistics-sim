@@ -23,6 +23,7 @@ import { carrierOf, asnNo, orderNo } from './codes'
 import { trail, tx, wmsOn } from './trace'
 import { isMonday, weeklyVoices } from './voices'
 import { ERAS, eraOf, techMonth, techWorks } from './tech'
+import { interceptOrder, officeDay, officeNight } from './office'
 
 const SH = config.staff.shift
 
@@ -80,6 +81,7 @@ export function dayStart(s: GameState): void {
   expirySweep(s)
   returnsBacklog(s)
   planRelocations(s)
+  officeDay(s)
   if (isMonday(s)) weeklyVoices(s)
   if (toDate(s.time).d === 1) {
     s.daily.cashMonthStart = cash(s)
@@ -121,6 +123,7 @@ export function orderArrive(s: GameState, customerId: string): void {
     // 法人：ケースでまとめて。前日までの注文を翌営業日に納品
     lines.push(...b2bLines(s, c))
     const o: Order = { id: `o${s.idSeq++}`, customerId: c.id, lines, receivedT: s.time, dueDay: nextBusinessDay(day + 1), status: 'waiting', picked: [], wrong: false, reship: false, shippedT: null, b2b: true }
+    if (interceptOrder(s, c, o)) return
     s.orders.push(o)
     orderIn(s, c, o, 'client')
     dispatchWork(s)
@@ -136,6 +139,7 @@ export function orderArrive(s: GameState, customerId: string): void {
   }
   const dueDay = isBusinessDay(day) && secOfDay(s.time) < cutoffSec(s) ? day : nextBusinessDay(day + 1)
   const o: Order = { id: `o${s.idSeq++}`, customerId: c.id, lines, receivedT: s.time, dueDay, status: 'waiting', picked: [], wrong: false, reship: false, shippedT: null }
+  if (interceptOrder(s, c, o)) return
   s.orders.push(o)
   orderIn(s, c, o, 'ec')
   dispatchWork(s)
@@ -273,6 +277,7 @@ function warnSatisfaction(s: GameState): void {
 }
 
 export function dayClose(s: GameState): void {
+  officeNight(s)
   // 保管料：今日、何かが置いてあった区画の数 × 日割り単価
   const used = slotsByCustomer(s)
   for (const c of s.customers) {

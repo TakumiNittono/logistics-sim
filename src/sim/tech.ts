@@ -176,7 +176,6 @@ export function buyTech(s: GameState, id: TechId): string | null {
     w.robot = true
     w.skill = 0.7
     w.color = '#94a3b8'
-    w.morale = 75
     s.staff.push(w)
   }
   if (id === 'space') s.career.fame += 30
@@ -198,8 +197,7 @@ function ceoIdea(s: GameState): void {
   const r = rng.next(s)
   if (r < 0.45) notify(s, '💡 社長の思いつき装置：棚の横で光って回るだけだった。社長室の飾りになりました', 'info')
   else if (r < 0.7) {
-    for (const w of s.staff) if (w.firedT === null && !w.robot) w.morale = Math.min(100, (w.morale ?? 72) + 6)
-    notify(s, '💡 社長の思いつき装置：みんなで笑ったので、職場の雰囲気が良くなった（やる気 +6）', 'good')
+    notify(s, '💡 社長の思いつき装置：みんなで笑った。それだけでした', 'info')
   } else if (r < 0.9) {
     s.company.boxes += 150
     notify(s, '💡 社長の思いつき装置：段ボールを自動で組み立てた！…150 箱だけ作って壊れた', 'good')

@@ -21,6 +21,15 @@ const KEEP_TX = 800
 const KEEP_SHIPPED = 300
 const KEEP_TRAIL = 24
 
+/** 記録の読み方の言葉：ハンディで読んだ「ピッ」・紙に書いた「手書き」・システムが送った「データ」 */
+export function scanWord(t: Pick<Tx, 'ok' | 'from' | 'code'>): string {
+  if (t.ok === false) return 'ブブー'
+  if (t.from === 'handy') return 'ピッ'
+  if (t.from === 'paper') return '✍ 手書き'
+  if (t.from === 'printer' || t.from === 'pc') return '🖨 印刷'
+  return t.code ? '📨 データ' : '✓'
+}
+
 /** WMS が動いているか（記録がシステムに入るか、紙か） */
 export function wmsOn(s: GameState): boolean {
   return s.company.wms === 'active'

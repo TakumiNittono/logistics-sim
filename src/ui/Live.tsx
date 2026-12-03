@@ -1,0 +1,217 @@
+/**
+ * 止めて中を見る（本人の指示 2026-12-02「現場で動いてるものを止めたら中が見える」）。
+ * 一時停止すると左に出る。いま倉庫のどこに何があるか（流れ）と、たった今の記録（届いた・ハンディで読んだ…）。
+ * コマ送りで、記録 1 件ずつ進めて追える。シミュレーションの結果は変えない（見るだけ・時間を進めるだけ）。
+ */
+import { useEffect, useState } from 'react'
+import { fmtDate, fmtTime } from '../sim/calendar'
+import { asnNo, orderNo } from '../sim/codes'
+import { SYS, scanWord } from '../sim/trace'
+import type { GameState, Tx } from '../sim/types'
+import { useGame } from '../game/store'
+import { frame, stepSim } from '../game/clock'
+import { Badge } from './wms/WmsScreen'
+
+type Item = { key: string; label: string; sub?: string; go: () => void }
+type Stage = { id: string; icon: string; name: string; n: number; unit: string; hint: string; items: Item[]; tone?: 'bad' }
+
+const cust = (g: GameState, id: string) => g.customers.find((c) => c.id === id)?.name ?? ''
+
+function stages(g: GameState, act: { trace: (id: string) => void; inbound: (id: string) => void; worker: (id: string) => void; stock: () => void }): { inb: Stage[]; out: Stage[] } {
+  const today = Math.floor(g.time / 86400)
+  const who = (orderId: string) => g.staff.find((w) => w.firedT === null && g.tasks.find((t) => t.id === w.taskId)?.orderIds?.includes(orderId))
+  const order = (o: GameState['orders'][number]): Item => {
+    const w = o.status === 'picking' ? who(o.id) : undefined
+    return {
+      key: o.id,
+      label: `${orderNo(o.id)} ${cust(g, o.customerId)}`,
+      sub: w ? `${w.name}：${w.doing}` : `${fmtTime(o.receivedT)} 受注・${o.lines.reduce((a, l) => a + l.qty, 0)}個`,
+      go: () => (w ? act.worker(w.id) : act.trace(o.id)),
+    }
+  }
+  const ib = (st: GameState['inbounds'][number]['status']) => g.inbounds.filter((i) => i.status === st)
+  const lots = (sts: string[]) => g.staging.filter((l) => !l.ret && sts.includes(l.state))
+  const lotItem = (l: GameState['staging'][number]): Item => {
+    const w = g.staff.find((x) => x.firedT === null && g.tasks.find((t) => t.id === x.taskId)?.lotId === l.id)
+    return {
+      key: l.id,
+      label: `${g.skus[l.skuId]?.name ?? l.skuId} ${l.cases}箱`,
+      sub: w ? `${w.name}：${w.doing}` : `${asnNo(l.inboundId)}・${{ unchecked: '検品待ち', checking: '検品中', checked: '棚入れ待ち', moving: '棚へ運搬中' }[l.state]}`,
+      go: () => (w ? act.worker(w.id) : act.inbound(l.inboundId)),
+    }
+  }
+  const stored = Object.values(g.slots).reduce((a, s) => a + s.actual, 0)
+  const sched = g.inbounds.filter((i) => i.status === 'scheduled').sort((a, b) => a.arriveT - b.arriveT)
+  const arrived = ib('arrived')
+  const unchecked = lots(['unchecked', 'checking'])
+  const checked = lots(['checked', 'moving'])
+  const st = (k: string) => g.orders.filter((o) => o.status === k)
+  const shippedToday = (g.shipped ?? []).filter((x) => Math.floor(x.shippedT / 86400) === today)
+  return {
+    inb: [
+      { id: 'sched', icon: '📋', name: '入荷予定', n: sched.length, unit: '便', hint: '荷主から「いつ・何を・何個送る」というデータ（ASN）が届いている', items: sched.map((i) => ({ key: i.id, label: `${asnNo(i.id)} ${cust(g, i.customerId)}`, sub: `${fmtDate(i.arriveT)} ${fmtTime(i.arriveT)} 着予定・${i.lines.reduce((a, l) => a + l.cases, 0)}箱`, go: () => act.inbound(i.id) })) },
+      { id: 'arrived', icon: '🚚', name: '到着・荷下ろし', n: arrived.length, unit: '台', hint: 'トラックが着いて、箱を入荷場に降ろしている', items: arrived.map((i) => ({ key: i.id, label: `${asnNo(i.id)} ${cust(g, i.customerId)}`, sub: `${fmtTime(i.arriveT)} 着`, go: () => act.inbound(i.id) })) },
+      { id: 'uncheck', icon: '🔎', name: '検品待ち・検品中', n: unchecked.length, unit: '山', hint: '箱のバーコードを読んで、予定の数と合っているか確かめる', items: unchecked.map(lotItem) },
+      { id: 'checked', icon: '🛒', name: '棚入れ待ち・運搬中', n: checked.length, unit: '山', hint: '検品が済んだ箱を台車で棚へ。棚番を読んで「ここに置いた」を記録', items: checked.map(lotItem) },
+      { id: 'stored', icon: '🗄️', name: '棚の中（保管）', n: stored, unit: '個', hint: '出荷を待っている在庫', items: [{ key: 'stock', label: 'WMS の在庫照会で見る', go: act.stock }] },
+    ],
+    out: [
+      { id: 'waiting', icon: '🧾', name: '受注（未引当）', n: st('waiting').length, unit: '件', hint: '注文データは届いたが、まだ誰も取りに行っていない', items: st('waiting').map(order) },
+      { id: 'picking', icon: '🚶', name: 'ピッキング中', n: st('picking').length, unit: '件', hint: '在庫を引き当てて、作業員が棚から取っている', items: st('picking').map(order) },
+      { id: 'packed', icon: '📦', name: '梱包済・集荷待ち', n: st('packed').length, unit: '件', hint: '送り状を貼って出荷場に置いた。運送会社の集荷を待つ', items: st('packed').map(order) },
+      { id: 'shipped', icon: '✅', name: '今日の出荷', n: shippedToday.length, unit: '件', hint: '運送会社に渡して「出荷確定」のデータを送った', items: shippedToday.slice(-30).reverse().map((r) => ({ key: r.id, label: `${orderNo(r.id)} ${cust(g, r.customerId)}`, sub: `${fmtTime(r.shippedT)} 出荷`, go: () => act.trace(r.id) })) },
+      { id: 'back', icon: '⛔', name: '欠品', n: st('backorder').length, unit: '件', hint: '在庫が足りなくて止まっている（荷主の入荷待ち）', items: st('backorder').map(order), tone: 'bad' },
+    ],
+  }
+}
+
+export function LiveView() {
+  const g = useGame((s) => s.game)!
+  useGame((s) => s.version)
+  const setSpeed = useGame((s) => s.setSpeed)
+  const select = useGame((s) => s.select)
+  const openScreen = useGame((s) => s.openScreen)
+  const focusTx = useGame((s) => s.focusTx)
+  const setFocusTx = useGame((s) => s.setFocusTx)
+  const xray = useGame((s) => s.xray)
+  const [open, setOpen] = useState<string | null>(null)
+  const [tab, setTab] = useState<'flow' | 'feed'>('flow')
+  // 止めた直後に 3D を 1 枚描いて、人の頭の上の吹き出しの位置を出す
+  useEffect(() => frame.invalidate?.(), [])
+  const act = {
+    trace: (id: string) => openScreen('trace', id),
+    inbound: (id: string) => openScreen('inbound', id),
+    worker: (id: string) => select({ kind: 'worker', id }),
+    stock: () => openScreen('stock'),
+  }
+  const { inb, out } = stages(g, act)
+  const feed = [...(g.txlog ?? [])].slice(-60).reverse()
+  const step = (m: 'tx' | number) => {
+    stepSim(m)
+    setTab('feed')
+  }
+  const clickTx = (t: Tx) => {
+    setFocusTx(t.id)
+    const w = g.staff.find((x) => x.name === t.who && x.firedT === null)
+    if (w) select({ kind: 'worker', id: w.id })
+    else openScreen('log', String(t.id))
+  }
+  return (
+    <div className="glass pointer-events-auto absolute bottom-24 left-3 top-[84px] z-10 flex w-[430px] flex-col rounded-2xl shadow-lg ring-2 ring-sky-400">
+      <div className="rounded-t-2xl bg-sky-600 px-3 py-2 text-white">
+        <div className="flex items-center justify-between">
+          <b>⏸ 止めて中を見ています</b>
+          <span className="num text-sm">
+            {fmtDate(g.time)} {fmtTime(g.time)}
+          </span>
+        </div>
+        <div className="mt-1.5 flex flex-wrap gap-1.5 text-xs">
+          <button onClick={() => step('tx')} className="rounded-md bg-white px-2 py-1 font-bold text-sky-700 shadow hover:bg-sky-50" title="次にスキャン・データ・到着などの記録が出るところまで進めて止める">
+            ▶| 次の記録まで
+          </button>
+          <button onClick={() => step(60)} className="rounded-md bg-white/20 px-2 py-1 hover:bg-white/30">
+            +1分
+          </button>
+          <button onClick={() => step(600)} className="rounded-md bg-white/20 px-2 py-1 hover:bg-white/30">
+            +10分
+          </button>
+          <button onClick={() => step(3600)} className="rounded-md bg-white/20 px-2 py-1 hover:bg-white/30">
+            +1時間
+          </button>
+          <button onClick={() => setSpeed(1)} className="ml-auto rounded-md bg-emerald-500 px-2 py-1 font-bold hover:bg-emerald-400">
+            ▶ 再開（スペース）
+          </button>
+        </div>
+      </div>
+      <div className="flex border-b border-slate-200 text-sm">
+        {(
+          [
+            ['flow', '🗺️ いまどこに何がある'],
+            ['feed', '📟 たった今の記録'],
+          ] as const
+        ).map(([k, l]) => (
+          <button key={k} onClick={() => setTab(k)} className={`flex-1 py-1.5 ${tab === k ? 'border-b-2 border-sky-600 font-bold text-sky-700' : 'text-slate-500'}`}>
+            {l}
+          </button>
+        ))}
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto p-3">
+        {tab === 'flow' ? (
+          <div className="space-y-3">
+            <Lane title="入荷の流れ（荷主 → 棚）" stages={inb} open={open} setOpen={setOpen} />
+            <Lane title="出荷の流れ（注文 → お客さん）" stages={out} open={open} setOpen={setOpen} />
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              数字を押すと中身が出ます。名前を押すとその人のハンディの画面、注文番号を押すと WMS の追跡（その荷物の道のり）が開きます。3D の人の頭の上にも、今していることが出ています。
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {feed.length === 0 && <p className="text-sm text-slate-400">まだ記録がありません。「次の記録まで」を押してください。</p>}
+            {feed.map((t) => (
+              <button key={t.id} onClick={() => clickTx(t)} className={`block w-full rounded-lg px-2 py-1.5 text-left text-xs ring-1 ${t.id === focusTx ? 'bg-amber-50 ring-2 ring-amber-400' : t.ok === false ? 'bg-rose-50 ring-rose-200' : 'bg-white ring-slate-200 hover:ring-sky-400'}`}>
+                <div className="flex items-center gap-1.5">
+                  <span className="num text-slate-400">{fmtTime(t.t)}</span>
+                  <Badge kind={t.kind} />
+                  <b className="truncate">{t.who}</b>
+                  <span className="ml-auto shrink-0 text-[10px] text-slate-400">
+                    {SYS[t.from].icon}→{SYS[t.to].icon}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-slate-700">{t.text}</div>
+                {t.code && (
+                  <div className={`mt-0.5 font-mono text-[10px] ${t.ok === false ? 'text-rose-600' : 'text-emerald-700'}`}>
+                    {SYS[t.from].icon} {scanWord(t)}：{t.code}
+                  </div>
+                )}
+                {t.table && (
+                  <div className="text-[10px] text-slate-500">
+                    {t.table}：{t.before ?? '（なし）'} → <b>{t.after}</b>
+                  </div>
+                )}
+                {xray && t.truth && <div className="text-[10px] font-bold text-rose-600">🔬 {t.truth}</div>}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function Lane({ title, stages, open, setOpen }: { title: string; stages: Stage[]; open: string | null; setOpen: (s: string | null) => void }) {
+  const cur = stages.find((s) => s.id === open)
+  return (
+    <div className="rounded-xl bg-white p-2 ring-1 ring-slate-200">
+      <div className="mb-1.5 text-xs font-bold text-slate-600">{title}</div>
+      <div className="flex items-stretch gap-0.5">
+        {stages.map((s, i) => (
+          <div key={s.id} className="flex flex-1 items-center gap-0.5">
+            {i > 0 && <span className="text-slate-300">›</span>}
+            <button
+              onClick={() => setOpen(open === s.id ? null : s.id)}
+              title={s.hint}
+              className={`flex-1 rounded-lg px-1 py-1.5 text-center ring-1 transition ${open === s.id ? 'bg-sky-600 text-white ring-sky-600' : s.tone === 'bad' && s.n > 0 ? 'bg-rose-50 ring-rose-200' : s.n > 0 ? 'bg-sky-50 ring-sky-200 hover:ring-sky-400' : 'bg-slate-50 text-slate-400 ring-slate-100'}`}
+            >
+              <div className="text-base leading-none">{s.icon}</div>
+              <div className="num text-sm font-black">{s.n.toLocaleString('ja-JP')}</div>
+              <div className="text-[9px] leading-tight">{s.name}</div>
+            </button>
+          </div>
+        ))}
+      </div>
+      {cur && (
+        <div className="mt-2 rounded-lg bg-slate-50 p-2">
+          <div className="mb-1 text-[11px] text-slate-500">{cur.hint}</div>
+          {cur.items.length === 0 && <div className="text-xs text-slate-400">今はありません</div>}
+          {cur.items.slice(0, 12).map((it) => (
+            <button key={it.key} onClick={it.go} className="block w-full rounded px-1.5 py-1 text-left text-xs hover:bg-white">
+              <span className="font-mono font-bold">{it.label}</span>
+              {it.sub && <span className="ml-1 text-slate-500">{it.sub}</span>}
+            </button>
+          ))}
+          {cur.items.length > 12 && <div className="text-[11px] text-slate-400">ほか {cur.items.length - 12}</div>}
+        </div>
+      )}
+    </div>
+  )
+}

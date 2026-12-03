@@ -8,7 +8,6 @@ const fmtV = (key: string, v: number) =>
 
 export function Voices() {
   const g = useGame((s) => s.game)!
-  const command = useGame((s) => s.command)
   const openScreen = useGame((s) => s.openScreen)
   const all = [...(g.voices ?? [])].reverse()
   const open = all.filter((v) => v.status === 'open')
@@ -27,7 +26,7 @@ export function Voices() {
               <b>{v.who}</b>「{v.text}」
             </div>
             <div className="mt-1 text-xs text-slate-600">
-              {v.cause}（今週 {fmtV(v.key, v.now)}／解決の目安 {fmtV(v.key, v.off)} 以下）{(v.weeks ?? 0) >= 2 && <b className="ml-1 text-rose-600">{v.weeks}週放置・やる気が下がっています</b>}
+              {v.cause}（今週 {fmtV(v.key, v.now)}／解決の目安 {fmtV(v.key, v.off)} 以下）{(v.weeks ?? 0) >= 2 && <b className="ml-1 text-rose-600">{v.weeks}週続いています</b>}
             </div>
             <div className="mt-1 text-xs font-bold text-emerald-700">改善策</div>
             <ul className="list-disc pl-4 text-xs text-slate-700">
@@ -39,11 +38,6 @@ export function Voices() {
               <Btn small kind="ghost" onClick={() => openScreen('time')}>
                 ⏱️ 時間分析で確かめる
               </Btn>
-              {!v.heard && (
-                <Btn small kind="ghost" onClick={() => command({ type: 'hearVoice', id: v.id })}>
-                  話を聞く（やる気 +3・この声で下がる分が半分に）
-                </Btn>
-              )}
             </div>
           </div>
         ))}

@@ -25,6 +25,7 @@ import type { Command, GameEvent, GameState } from './types'
 import { buyTech, stopTech } from './tech'
 import { buildLayout, makeRack, rebuildLayout } from './warehouse'
 import { buyBoxes, complaint, dispatchWork, onStep, pickup } from './work'
+import { act, cancelFromList, manualImport, markSeen, onOfficeEvent, orderCount, splitOrder } from './office'
 
 export const SAVE_VERSION = 4
 
@@ -116,6 +117,7 @@ function handle(s: GameState, e: GameEvent): void {
     case 'taxDue': return payTax(s, Number(d.amount), Number(d.year))
     case 'inquiry': return inquiry(s)
     case 'returnArrive': return returnArrive(s, String(d.c), String(d.lines))
+    case 'office': return onOfficeEvent(s, d)
   }
 }
 
@@ -414,6 +416,34 @@ function apply(s: GameState, cmd: Command): Result {
       notify(s, '会社は倒産しました', 'bad')
       return ok
     }
+    case 'officeAct': {
+      const r = act(s, cmd.id, cmd.choice, 'you')
+      if (r.ok) dispatchWork(s)
+      return r.ok ? ok : ng(r.reason!)
+    }
+    case 'officeSeen':
+      markSeen(s)
+      return ok
+    case 'cancelOrder': {
+      const r = cancelFromList(s, cmd.orderId)
+      if (r.ok && r.text) notify(s, r.text, 'info')
+      return r.ok ? ok : ng(r.reason!)
+    }
+    case 'splitOrder': {
+      const o = s.orders.find((x) => x.id === cmd.orderId)
+      if (!o || !splitOrder(s, o)) return ng('分けて出せません（欠品中で 2 行以上、かつ先に出せる商品がある注文だけ）')
+      dispatchWork(s)
+      return ok
+    }
+    case 'countSlot': {
+      const r = orderCount(s, cmd.slotId)
+      if (r.ok) dispatchWork(s)
+      return r.ok ? ok : ng(r.reason!)
+    }
+    case 'manualImport': {
+      const r = manualImport(s, cmd.customerId)
+      return r.ok ? ok : ng(r.reason!)
+    }
     case 'setting': {
       s.settings[cmd.key] = cmd.value
       if (cmd.key === 'overtime' && !cmd.value) dispatchWork(s)
@@ -448,8 +478,6 @@ function apply(s: GameState, cmd: Command): Result {
       const v = s.voices?.find((x) => x.id === cmd.id)
       if (!v || v.heard) return ng('もう聞きました')
       v.heard = true
-      const w = s.staff.find((x) => x.name === v.who && x.firedT === null)
-      if (w) w.morale = Math.min(100, (w.morale ?? 72) + 3)
       return ok
     }
     case 'ackCard': {

@@ -5,6 +5,7 @@
 import { config } from '../sim/config'
 import { advanceTo, isQuiet, nextEventT, nobodyOnShift } from '../sim/engine'
 import { dayIndex } from '../sim/calendar'
+import { unseenItems } from '../sim/office'
 import { saveTo, useGame } from './store'
 
 let raf = 0
@@ -64,7 +65,7 @@ function tick(now: number) {
   const g = st.game
   if (!g) return
   const before = g.time
-  const blocked = g.phase !== 'running' || (g.settings.pauseOnCard && g.progress.cardQueue.length > 0)
+  const blocked = g.phase !== 'running' || (g.settings.pauseOnCard && g.progress.cardQueue.length > 0) || unseenItems(g).length > 0
   frame.skipping = false
   if (!blocked && st.speed > 0) {
     const rate = config.time.secondsPerRealSecondAt1x * st.speed
@@ -120,6 +121,42 @@ if (typeof window !== 'undefined') {
   // 窓の上でマウスを押した・キーを押した＝戻ってきた（focus が来ない時の保険）
   window.addEventListener('pointerdown', () => setAway(false), true)
   window.addEventListener('keydown', () => setAway(false), true)
+}
+
+/**
+ * コマ送り（止めて中を見る）。速度は 0 のまま、時間だけ進める。
+ *  'tx'：次の記録（スキャン 1 回・データ 1 通・トラックの到着…）が出るまで、出来事を 1 つずつ進める
+ *  数字：その秒数だけ進める
+ * 出た記録を光らせ、その記録をした作業員を選んで、ハンディの画面を右に出す。
+ */
+export function stepSim(mode: 'tx' | number): number | null {
+  const st = useGame.getState()
+  const g = st.game
+  if (!g || g.phase !== 'running') return null
+  if (st.speed !== 0) st.setSpeed(0)
+  const lastId = () => g.txlog?.[g.txlog.length - 1]?.id ?? -1
+  const before = lastId()
+  if (mode === 'tx') {
+    const limit = g.time + 7 * 86400
+    for (let i = 0; i < 50_000 && g.phase === 'running'; i++) {
+      const t = nextEventT(g)
+      if (t > limit) break
+      advanceTo(g, t, 1)
+      if (lastId() !== before) break
+    }
+  } else advanceTo(g, g.time + mode)
+  frame.simTime = g.time
+  frame.invalidate?.()
+  const after = lastId()
+  const tx = after !== before ? g.txlog?.[g.txlog.length - 1] : undefined
+  const w = tx ? g.staff.find((x) => x.name === tx.who && x.firedT === null) : undefined
+  useGame.setState((s) => ({
+    version: s.version + 1,
+    slow: s.slow + 1,
+    focusTx: tx ? tx.id : s.focusTx,
+    selection: w ? { kind: 'worker', id: w.id } : s.selection,
+  }))
+  return tx ? tx.id : null
 }
 
 export function stopClock() {

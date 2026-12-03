@@ -7,7 +7,7 @@ import { config, HOUR } from './config'
 import { secOfDay, isBusinessDay, dayIndex, toDate } from './calendar'
 import { accuracy } from './ai'
 import { rankName, rankRevenue } from './career'
-import { capacityHours, committedHours, quote } from './customers'
+import { capacityHours, committedHours, mondayLoad, quote, shiftHours, USABLE } from './customers'
 import { grade } from './funding'
 import type { GameState, WmsModuleId } from './types'
 import { totalSlots, usedSlots } from './warehouse'
@@ -70,31 +70,37 @@ export function advise(s: GameState, cashNow: number): Advice[] {
   for (const c of prospects.slice(0, 1)) {
     const q = quote(s, c)
     const over = q.usedHours + q.hours > q.capacityHours
+    const mon = q.monday.need > q.monday.have
     add({
-      id: `quote:${c.id}`, tone: over ? 'warn' : 'tip', title: `${c.name} の見積が届いています`,
+      id: `quote:${c.id}`, tone: over || mon ? 'warn' : 'tip', title: `${c.name} の見積が届いています`,
       body: over
         ? `月の売上 約${yen(q.revenue)}。ただし必要な作業 約${q.hours}時間で、今の人手（${q.capacityHours}時間）を超えます。契約するなら先に人を増やしましょう。`
-        : `月の売上 約${yen(q.revenue)}、作業 約${q.hours}時間・区画 約${q.slots}。人手と棚に余裕があるので、契約を考えましょう。`,
+        : mon
+          ? `月の売上 約${yen(q.revenue)}。月の合計では間に合いますが、月曜（土日の注文がまとめて来る日）は集荷までに ${q.monday.need} 時間要るのに ${q.monday.have} 時間しかありません。契約するなら月曜に人を足しましょう。`
+          : `月の売上 約${yen(q.revenue)}、作業 約${q.hours}時間・区画 約${q.slots}。月曜の山（${q.monday.need}/${q.monday.have} 時間）も含めて余裕があるので、契約を考えましょう。`,
       panel: 'sales',
     })
   }
   const cap = capacityHours(s)
   const used = committedHours(s)
+  const mon = mondayLoad(s)
+  if (active.length > 0 && used <= cap * 1.05 && mon.need > mon.have * 1.05)
+    add({ id: 'monday', tone: 'warn', title: '月曜に人が足りない', body: `月の合計は足りていますが、月曜は土日の注文がまとめて来るので、集荷（17 時）までに 約${mon.need}時間 要るのに ${mon.have}時間 しかありません。月曜に遅れが出ます。パートを足す・繁忙期は派遣・AI 予測（忙しい日は勤務を延ばす）で月曜を厚くしましょう。`, panel: 'staff' })
   if (active.length > 0 && used > cap * 1.05)
-    add({ id: 'capacity', tone: 'warn', title: '人手が足りていない', body: `お客さんの作業は月 約${Math.round(used)}時間、今の人手は ${Math.round(cap)}時間。遅れはお客さんの満足度を下げます。人材 → パートなら 1人 月 約${yen(5 * 21 * config.staff.parttime.hourly * 1.15)}。`, panel: 'staff' })
+    add({ id: 'capacity', tone: 'warn', title: '人手が足りていない', body: `お客さんの作業は月 約${Math.round(used)}時間（先月の実績で補正）、今の人手で作業に使えるのは ${Math.round(cap)}時間。遅れはお客さんの満足度を下げます。人材 → パートなら 1人 月 約${yen(5 * 21 * config.staff.parttime.hourly * 1.15)}。`, panel: 'staff' })
   // 人が多すぎる：見積の時間ではなく、先月「実際に作業していた時間」と払った勤務時間で比べる（遅れが出ている時は出さない）
   const hiredN = working.filter((w) => w.kind !== 'founder' && !w.robot).length
   if (last && hiredN >= 2 && last.kpi.late / Math.max(1, last.kpi.ordersShipped) < 0.02 && k.late / Math.max(1, k.ordersShipped) < 0.02) {
-    const sh = config.staff.shift
-    const ftH = (sh.end - sh.start - (sh.lunchEnd - sh.lunchStart)) / 3600
-    const ptH = (config.staff.parttime.end - config.staff.parttime.start) / 3600
-    const paid = working.filter((w) => !w.robot).reduce((a, w) => a + (w.kind === 'parttime' ? ptH : ftH) * 21, 0)
+    const ptH = shiftHours('parttime')
+    const paid = working.filter((w) => !w.robot).reduce((a, w) => a + shiftHours(w.kind) * 21, 0)
     const worked = (Object.values(last.kpi.workSec).reduce((a, b) => a + b, 0) + (last.kpi.waitSec ?? 0)) / 3600
     if (paid > 0 && worked < paid * 0.45) {
       const ptMonth = ptH * 21 * config.staff.parttime.hourly * (1 + config.staff.parttime.burden)
-      const extra = Math.floor((paid - worked / 0.75) / (ptH * 21))
+      // 月曜の山に要る人は減らせない：月の余りと、月曜の余り（パート 1 人＝集荷まで 5 時間）の少ない方
+      const monSpare = Math.floor((mon.have - mon.need) / (ptH * USABLE))
+      const extra = Math.min(Math.floor((paid - worked / 0.75) / (ptH * 21)), monSpare)
       if (extra >= 1)
-        add({ id: 'overstaff', tone: 'warn', title: '人が多すぎる（もうけを削っている）', body: `先月、払った勤務時間 約${Math.round(paid)}時間のうち、作業していたのは 約${Math.round(worked)}時間（${Math.round((worked / paid) * 100)}%）。パート換算で約 ${extra} 人分が余っています（1 人 月 約${yen(ptMonth)}）。営業で荷主を増やすか、パートから減らしましょう。`, panel: 'staff' })
+        add({ id: 'overstaff', tone: 'warn', title: '人が多すぎる（もうけを削っている）', body: `先月、払った勤務時間 約${Math.round(paid)}時間のうち、作業していたのは 約${Math.round(worked)}時間（${Math.round((worked / paid) * 100)}%）。いちばん忙しい月曜（集荷までに ${mon.need}/${mon.have} 時間）を見ても、パート換算で約 ${extra} 人分が余っています（1 人 月 約${yen(ptMonth)}）。営業で荷主を増やすか、パートから減らしましょう。`, panel: 'staff' })
     }
   }
   const stale = s.orders.filter((o) => o.status === 'waiting' && s.time - o.receivedT > 3 * 86400).length

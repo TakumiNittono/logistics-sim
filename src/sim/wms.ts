@@ -11,6 +11,7 @@ import { post } from './ledger'
 import { card, notify } from './notify'
 import { schedule } from './queue'
 import type { GameState, Task, WmsModuleId, Worker } from './types'
+import { onCountDiff } from './office'
 
 export const W = config.wms
 export const MODULE_IDS = Object.keys(W.modules) as WmsModuleId[]
@@ -182,10 +183,15 @@ export function cycleCountRack(s: GameState, task: Task): void {
   if (!rack) return
   let fixed = 0
   let missingValue = 0
-  for (const id of rack.slotIds) {
-    const sl = s.slots[id]
-    const off = sl.book !== sl.actual || (sl.actual > 0 && sl.bookSkuId !== sl.skuId)
-    if (!off) continue
+  const offs = rack.slotIds.map((id) => s.slots[id]).filter((sl) => !sl.hold && (sl.book !== sl.actual || (sl.actual > 0 && sl.bookSkuId !== sl.skuId)))
+  // WMS の事務所に承認を回す（在庫調整は承認制）。任せる設定なら、今までどおりその場で直す
+  if (onCountDiff(s, rack.code, offs)) {
+    addEffect(s, 'cycleCount', 0, offs.length)
+    notify(s, `循環棚卸（ラック ${rack.code}）：${offs.length}区画が帳簿と違います。承認まで、その区画は引当を止めます（WMS 画面 → 要対応）`, 'warn')
+    return
+  }
+  if (offs.length === 0 && task.priority <= 2) notify(s, `棚卸指示（ラック ${rack.code}）：帳簿と実物は合っていました`, 'info')
+  for (const sl of offs) {
     fixed++
     s.kpi.stocktakeDiff++
     if (sl.bookSkuId && sl.bookSkuId === sl.skuId && sl.book > sl.actual) missingValue += (sl.book - sl.actual) * s.skus[sl.bookSkuId].value

@@ -5,10 +5,10 @@ import { config, DAY, HOUR } from './config'
 import { addBusinessDays, dayIndex, nextBusinessDay, toDate } from './calendar'
 import { schedule } from './queue'
 import * as rng from './rng'
-import type { Customer, GameState, Inbound, PriceList, Sku } from './types'
+import type { Customer, GameState, Inbound, PriceList, Sku, Worker } from './types'
 import { notify } from './notify'
 import { totalSlots, usedSlots } from './warehouse'
-import { inboundExp } from './part2'
+import { inboundExp, peakOf } from './part2'
 
 type Template = {
   key: string
@@ -251,6 +251,13 @@ export type Quote = {
   freeSlots: number
   capacityHours: number
   usedHours: number
+  /** 作業時間の見積の根拠：先月の実際の作業時間で補正した倍率（実績がなければ 1） */
+  factor: number
+  basis: 'actual' | 'formula'
+  /** 契約期間に繁忙期が来るなら、その月と倍率 */
+  peak: { name: string; mult: number } | null
+  /** いちばん忙しい日（月曜）：集荷までに要る作業時間と、集荷までに使える時間（契約した後） */
+  monday: { need: number; have: number }
 }
 
 /** 見積：毎月どれくらいの売上・作業・区画になるか */
@@ -269,9 +276,14 @@ export function quote(s: GameState, c: Customer): Quote {
     { label: `保管料（約${slots}区画）`, amount: slots * c.prices.storagePerSlotDay * 30 },
     { label: `ピッキング・梱包（${c.monthlyOrders.toLocaleString()}件）`, amount: c.monthlyOrders * c.prices.pickPackPerOrder + extra * c.prices.extraUnit },
   ]
-  const perOrderSec = orderSec(c)
-  const perUnitSec = config.operations.inspectPerUnit + config.operations.putawayPerCase / 24 + 10
-  const hours = Math.round((c.monthlyOrders * perOrderSec + units * perUnitSec) / HOUR)
+  const f = workFactor(s)
+  const hours = Math.round(rawHours(c, 1) * f.factor)
+  const m0 = toDate(s.time).m
+  let peak: Quote['peak'] = null
+  for (let i = 0; i < 3 && !peak; i++) {
+    const p = peakOf(((m0 - 1 + i) % 12) + 1)
+    if (p) peak = { name: p.name, mult: p.mult }
+  }
   return {
     revenue: breakdown.reduce((a, b) => a + b.amount, 0),
     breakdown,
@@ -281,22 +293,87 @@ export function quote(s: GameState, c: Customer): Quote {
     freeSlots: totalSlots(s) - usedSlots(s),
     capacityHours: capacityHours(s),
     usedHours: committedHours(s),
+    factor: f.factor,
+    basis: f.basis,
+    peak,
+    monday: mondayLoad(s, c),
   }
 }
 
-/** 今の人員で 1 か月に働ける時間（残業なし） */
+/**
+ * 月曜の山。注文は土日も毎日届くが、出荷は平日だけ。金曜の締め以降・土・日・月曜の締めまでの
+ * 約 3 日分の注文を、月曜の集荷（17 時）までに出す必要がある。月の合計時間が足りていても、
+ * この日に人が足りないと遅れる（見積で「人は足りるはず」なのに遅れる、の正体）。
+ */
+export function mondayLoad(s: GameState, extra?: Customer): { need: number; have: number } {
+  const f = workFactor(s).factor
+  const list = s.customers.filter((c) => c.status === 'active')
+  if (extra && !list.includes(extra)) list.push(extra)
+  const o = config.operations
+  let need = 0
+  for (const c of list) {
+    const g = c.status === 'active' ? c.growth : 1
+    const perDay = (c.monthlyOrders * g) / 30
+    const outbound = perDay * 3 * orderSec(c)
+    const inbound = ((c.monthlyOrders * g * c.unitsPerOrder) / 21) * (o.inspectPerUnit + o.putawayPerCase / 24 + 10)
+    need += (outbound + inbound) * f
+  }
+  const sh = config.staff.shift
+  const pickup = o.pickup
+  let have = 0
+  for (const w of s.staff) {
+    if (w.firedT !== null) continue
+    if (w.kind === 'parttime') have += (Math.min(pickup, config.staff.parttime.end) - config.staff.parttime.start) / HOUR
+    else have += ((pickup - sh.start - (sh.lunchEnd - sh.lunchStart)) / HOUR) * (w.kind === 'founder' ? 0.85 : 1)
+  }
+  return { need: Math.round(need / HOUR), have: Math.round(have * USABLE) }
+}
+
+/** 勤務 1 日の時間（定時・昼休みを除く）。パートは昼休みなし */
+export function shiftHours(kind: Worker['kind']): number {
+  const sh = config.staff.shift
+  if (kind === 'parttime') return (config.staff.parttime.end - config.staff.parttime.start) / HOUR
+  return (sh.end - sh.start - (sh.lunchEnd - sh.lunchStart)) / HOUR
+}
+
+/** 勤務時間のうち、実際に作業に使える割合（作業と作業の間の移動・準備・梱包台の空き待ちを除く） */
+export const USABLE = 0.85
+
+/**
+ * 今の人員で 1 か月（21 営業日）に作業に使える時間（残業なし）。
+ * 払う勤務時間 × 85%。社長は営業や事務もあるので、さらに 85%。派遣・ロボ太も入れる。
+ * 見積・アドバイス・自動プレイは、全部この 1 つの数字を使う（ばらばらに計算して食い違わないように）。
+ */
 export function capacityHours(s: GameState): number {
   let h = 0
   for (const w of s.staff) {
     if (w.firedT !== null) continue
-    if (w.kind === 'parttime') h += 5 * 21
-    else h += 8 * 21 * (w.kind === 'founder' ? 0.85 : 1) // 社長は営業や事務の時間もいる
+    h += shiftHours(w.kind) * 21 * (w.kind === 'founder' ? 0.85 : 1)
   }
-  return Math.round(h)
+  return Math.round(h * USABLE)
 }
 
+/**
+ * 見積の作業時間の補正。式（1 件・1 個あたりの標準の秒数）だけだと、倉庫の広さ・紙か WMS か・
+ * 機械の有無で実際とずれる（測ると 0.5〜1.8 倍）。先月の「実際の作業時間 ÷ 式で出した時間」で直す。
+ * 出荷が 100 件未満の月は当てにならないので、式のまま。
+ */
+export function workFactor(s: GameState): { factor: number; basis: 'actual' | 'formula' } {
+  const m = s.months[s.months.length - 1]
+  if (!m || m.kpi.ordersShipped < 100) return { factor: 1, basis: 'formula' }
+  const active = s.customers.filter((c) => c.status === 'active' || (c.endT !== null && c.endT > s.time - 40 * DAY))
+  const expOrders = active.reduce((a, c) => a + c.monthlyOrders * c.growth, 0)
+  const expHours = active.reduce((a, c) => a + rawHours(c, c.growth), 0)
+  if (expOrders <= 0 || expHours <= 0) return { factor: 1, basis: 'formula' }
+  const actual = (Object.values(m.kpi.workSec).reduce((a, b) => a + b, 0) + (m.kpi.waitSec ?? 0)) / HOUR
+  const factor = actual / m.kpi.ordersShipped / (expHours / expOrders)
+  return { factor: Math.max(0.5, Math.min(2.5, Math.round(factor * 100) / 100)), basis: 'actual' }
+}
+
+/** 契約中の荷主の作業時間（月）。見積と同じ式・同じ補正 */
 export function committedHours(s: GameState): number {
-  return s.customers.filter((c) => c.status === 'active').reduce((a, c) => a + quote0(c), 0)
+  const f = workFactor(s).factor
+  return Math.round(s.customers.filter((c) => c.status === 'active').reduce((a, c) => a + rawHours(c, c.growth), 0) * f)
 }
 
 /** 1 件の出荷にかかる作業（秒）の見込み。法人はケースで取るが、行が多く納品書がいる */
@@ -310,10 +387,11 @@ function orderSec(c: Customer): number {
   return 60 + 25 + o.pickPerLine * 1.2 + o.pickPerUnit * c.unitsPerOrder + o.packPerOrder + o.packPerUnit * c.unitsPerOrder + o.shipCheck.visual
 }
 
-function quote0(c: Customer): number {
+/** 式だけで出した月の作業時間（出荷 ＋ 入荷検品・棚入れ）。growth は注文の伸び */
+function rawHours(c: Customer, growth: number): number {
   const o = config.operations
-  const units = c.monthlyOrders * c.growth * c.unitsPerOrder
-  return Math.round((c.monthlyOrders * c.growth * orderSec(c) + units * (o.inspectPerUnit + 11)) / HOUR)
+  const units = c.monthlyOrders * growth * c.unitsPerOrder
+  return (c.monthlyOrders * growth * orderSec(c) + units * (o.inspectPerUnit + o.putawayPerCase / 24 + 10)) / HOUR
 }
 
 export function accept(s: GameState, c: Customer): void {

@@ -10,11 +10,32 @@ export type Selection = { kind: 'rack' | 'worker' | 'truck' | 'table' | 'office'
 export type Placing = 'rack' | 'table' | null
 
 /** WMS の画面（docs/08 §7）。tab と、開いている物の id */
-export type ScreenTab = 'home' | 'inbound' | 'stock' | 'outbound' | 'work' | 'log' | 'links' | 'trace' | 'time'
+export type ScreenTab = 'home' | 'inbound' | 'stock' | 'outbound' | 'work' | 'log' | 'links' | 'trace' | 'time' | 'locs' | 'picklist' | 'shipping' | 'items' | 'clients' | 'users' | 'tasks'
 export type Screen = { tab: ScreenTab; ref?: string } | null
+
+/**
+ * いま画面を見ている人（右上のログイン切り替え）。セーブには入れない（見る人を変えても、倉庫は同じ）。
+ * owner＝社長（全部見える）・office＝事務所の出荷担当・leader＝現場リーダー・worker＝作業員（ハンディだけ）
+ * client＝荷主（自分の会社の分だけ）・carrier＝運送会社（集荷と出荷データだけ）
+ */
+export type Viewer =
+  | { kind: 'owner' }
+  | { kind: 'office' }
+  | { kind: 'leader' }
+  | { kind: 'worker'; id: string }
+  | { kind: 'client'; id: string }
+  | { kind: 'carrier' }
 
 type Store = {
   screen: Screen
+  viewer: Viewer
+  setViewer: (v: Viewer) => void
+  /** WMS 画面の「荷主」切り替え（null＝全荷主） */
+  wmsClient: string | null
+  setWmsClient: (id: string | null) => void
+  /** 止めて見ている時に、光らせる記録（コマ送りで出た記録） */
+  focusTx: number | null
+  setFocusTx: (id: number | null) => void
   /** 裏側を見る（WMS が知らない本当のこと・書き換わった表を見せる） */
   xray: boolean
   openScreen: (tab: ScreenTab, ref?: string) => void
@@ -43,6 +64,19 @@ type Store = {
 
 export const useGame = create<Store>((set, get) => ({
   screen: null,
+  viewer: { kind: 'owner' },
+  setViewer: (v) =>
+    set({
+      viewer: v,
+      wmsClient: v.kind === 'client' ? v.id : null,
+      screen: v.kind === 'office' || v.kind === 'leader' ? { tab: 'home' } : null,
+      panel: null,
+      selection: null,
+    }),
+  wmsClient: null,
+  setWmsClient: (id) => set({ wmsClient: id }),
+  focusTx: null,
+  setFocusTx: (id) => set({ focusTx: id }),
   xray: false,
   openScreen: (tab, ref) => set({ screen: { tab, ref } }),
   closeScreen: () => set({ screen: null }),
@@ -55,9 +89,9 @@ export const useGame = create<Store>((set, get) => ({
   selection: null,
   placing: null,
   toast: null,
-  newGame: () => set({ game: createGame((Date.now() % 2_147_483_647) | 0), speed: 1, panel: null, selection: null, placing: null }),
-  loadGame: (s) => set({ game: s, screen: null, speed: 0, panel: null, selection: null, placing: null, version: get().version + 1 }),
-  quit: () => set({ game: null, screen: null, panel: null, selection: null, placing: null }),
+  newGame: () => set({ game: createGame((Date.now() % 2_147_483_647) | 0), viewer: { kind: 'owner' }, focusTx: null, speed: 1, panel: null, selection: null, placing: null }),
+  loadGame: (s) => set({ game: s, screen: null, viewer: { kind: 'owner' }, focusTx: null, speed: 0, panel: null, selection: null, placing: null, version: get().version + 1 }),
+  quit: () => set({ game: null, viewer: { kind: 'owner' }, screen: null, panel: null, selection: null, placing: null }),
   command: (cmd) => {
     const g = get().game
     if (!g) return { ok: false, msg: 'ゲームが始まっていません' }

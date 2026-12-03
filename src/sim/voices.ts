@@ -1,11 +1,10 @@
 /**
- * 現場の声とやる気（docs/08 §10）。
+ * 現場の声（docs/08 §10）。
  * 声はランダムに出さない。先週 1 週間の実際の記録（作業時間・ミス・残業…）から、困っていることを判定して出す。
- * 手を打って数字が良くなれば「解決」。放っておくとやる気が下がり、ミスが増え、最後は辞めてしまう。
+ * 手を打って数字が良くなれば「解決」。やる気の数値や、勝手に辞める仕組みは持たない（本人の指示 2026-12-02）。
  */
 import { monthKey, toDate } from './calendar'
 import { notify } from './notify'
-import { fire } from './staff'
 import { maxExpansions } from './career'
 import { has } from './wms'
 import { config, DAY } from './config'
@@ -281,23 +280,6 @@ const RULES: Rule[] = [
   },
 ]
 
-const M = { start: 72, low: 40, quit: 18 }
-
-export function morale(w: Worker): number {
-  return w.morale ?? M.start
-}
-
-/** やる気が作業の速さに与える倍率（やる気 100 で 1.05、20 で 0.93） */
-export function moraleSpeed(w: Worker): number {
-  return 0.9 + 0.15 * (morale(w) / 100)
-}
-
-/** やる気が低いとミスが増える（40 を切ると、下がった分だけ増える） */
-export function moraleErrorMult(w: Worker): number {
-  const m = morale(w)
-  return m >= M.low ? 1 : 1 + (M.low - m) / 40
-}
-
 function speaker(s: GameState, r: Rule, n: number): Worker | null {
   if (r.who) return r.who(s)[0] ?? null
   const xs = hired(s)
@@ -305,7 +287,7 @@ function speaker(s: GameState, r: Rule, n: number): Worker | null {
   return xs[n % xs.length]
 }
 
-/** 月曜の朝に、先週の記録から声を出す・解決を判定する・やる気を動かす */
+/** 月曜の朝に、先週の記録から声（困りごと）を出す・解決を判定する。やる気・自動の退職はない */
 export function weeklyVoices(s: GameState): void {
   s.voices ??= []
   const w = lastWeek(s)
@@ -322,8 +304,6 @@ export function weeklyVoices(s: GameState): void {
         open.status = 'resolved'
         open.resolvedT = s.time
         open.now = v
-        const who = s.staff.find((x) => x.name === open.who && x.firedT === null)
-        for (const x of s.staff) if (x.firedT === null && x.kind !== 'founder') x.morale = Math.min(100, morale(x) + (x === who ? 6 : 2))
         notify(s, `🙌 ${open.who}さん「${r.thanks}」（現場の声が解決）`, 'good')
       } else {
         open.now = v
@@ -342,36 +322,6 @@ export function weeklyVoices(s: GameState): void {
       notify(s, `💬 ${who.name}さん「${r.say}」→ ${hints[0] ?? ''}（人材 → 現場の声）`, 'warn')
     }
   }
-  // やる気：未解決の声が長引くと下がる・残業が多いと下がる・何もなければ少しずつ戻る
-  const opens = s.voices.filter((x) => x.status === 'open')
-  const staleVs = opens.filter((x) => (x.weeks ?? 0) >= 2)
-  const stale = staleVs.length
-  // 話を聞いてもらえた声は、下がり方が半分。1 週で下がるのは最大 4（いきなり辞めない）
-  const drain = Math.min(4, staleVs.reduce((a, v) => a + (v.heard ? 1 : 2), 0))
-  for (const x of s.staff) {
-    if (x.firedT !== null || x.kind === 'founder' || x.robot) continue
-    let m = morale(x)
-    m -= drain
-    const ot = x.overtimeThisMonth
-    if (ot > 12) m -= 3
-    // 困りごとがなければ、ふつう（75）に向かってゆっくり戻る
-    if (stale === 0 && ot <= 6) m += (75 - m) * 0.25
-    else if (m > 75) m -= 2
-    const before = morale(x)
-    x.morale = Math.max(0, Math.min(100, Math.round(m)))
-    if (before > 32 && x.morale <= 32 && x.tempUntilT === undefined)
-      notify(s, `😟 ${x.name}さんのやる気が ${x.morale} まで下がっています（18 以下で辞めます）。人材 →「現場の声」の困りごとを解決してください`, 'bad')
-  }
-  // やる気がとても低い人は辞める（派遣は期間が終われば帰るので除く）
-  for (const x of s.staff) {
-    if (x.firedT !== null || x.kind === 'founder' || x.robot || x.tempUntilT !== undefined) continue
-    if (morale(x) <= M.quit) {
-      const why = opens.find((v) => v.who === x.name) ?? opens[0]
-      notify(s, `😢 ${x.name}さんが辞めました${why ? `（解決されなかった困りごと：「${why.text}」）` : ''}`, 'bad')
-      s.voices.push({ id: `v${s.idSeq++}`, key: 'quit', t: s.time, who: x.name, text: '困りごとが解決されないので辞めます', cause: `やる気が ${morale(x)} まで下がった（未解決の声 ${opens.length} 件）`, hints: ['声が出たら早めに手を打つ', '残業を減らす'], status: 'resolved', first: 0, now: 0, weeks: 0, on: 0, off: 0, resolvedT: s.time })
-      fire(s, x)
-    }
-  }
   if (s.voices.length > 60) s.voices.splice(0, s.voices.length - 60)
 }
 
@@ -380,4 +330,3 @@ export function isMonday(s: GameState): boolean {
 }
 
 export const VOICE_RULES = RULES
-export const MORALE = M

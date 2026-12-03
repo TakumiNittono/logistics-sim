@@ -102,29 +102,15 @@ describe('奥の 2 列目', () => {
 })
 
 describe('現場の声とやる気', () => {
-  it('やる気は 0〜100 におさまり、声は原因と打てる手を持つ', () => {
+  it('声は原因と打てる手を持ち、やる気で勝手に辞める人はいない', () => {
     const s = fresh()
+    for (const w of s.staff) w.morale = 0
     playDays(s, 40)
-    for (const w of s.staff) {
-      if (w.morale === undefined) continue
-      expect(w.morale).toBeGreaterThanOrEqual(0)
-      expect(w.morale).toBeLessThanOrEqual(100)
-    }
+    expect(s.voices.some((v) => v.key === 'quit')).toBe(false)
     for (const v of s.voices) {
       expect(v.cause.length).toBeGreaterThan(0)
       expect(v.hints.length).toBeGreaterThan(0)
     }
-  })
-  it('話を聞くと、その人のやる気が上がり、二度は聞けない', () => {
-    const s = fresh()
-    playDays(s, 40)
-    const v = s.voices.find((x) => x.status === 'open' && !x.heard)
-    if (!v) return
-    const w = s.staff.find((x) => x.name === v.who && x.firedT === null)
-    const m = w?.morale ?? 0
-    expect(dispatch(s, { type: 'hearVoice', id: v.id }).ok).toBe(true)
-    if (w) expect(w.morale).toBe(Math.min(100, m + 3))
-    expect(dispatch(s, { type: 'hearVoice', id: v.id }).ok).toBe(false)
   })
 })
 

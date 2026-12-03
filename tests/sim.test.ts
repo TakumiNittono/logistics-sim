@@ -183,7 +183,9 @@ describe('バランス（自動プレイヤー）', () => {
     let cleared = 0
     for (let seed = 1; seed <= 12; seed++) {
       const s = newCompany(seed)
-      playDays(s, 300)
+      // 360 日：自動プレイヤーは見積の「月曜の山」を見て人を足す（遅らせて満足度を下げる代わりに人件費を払う）ので、
+      // 遅れを出していた頃（300 日）より、WMS を買うお金がたまるのが少し遅い
+      playDays(s, 360)
       if (s.progress.cleared && s.phase !== 'bankrupt') cleared++
     }
     expect(cleared).toBeGreaterThanOrEqual(10)

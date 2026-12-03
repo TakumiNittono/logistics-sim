@@ -7,23 +7,15 @@ import { fmtDate, fmtTime } from '../../sim/calendar'
 import { asnNo, carrierOf, fmtTracking, gs1Text, itfOf, janOf, locCode, lotNo, orderNo, trackingNo } from '../../sim/codes'
 import { SYS } from '../../sim/trace'
 import type { GameState, Order, ShippedRecord, Slot, SysId, Tx, TxKind } from '../../sim/types'
-import { useGame, type ScreenTab } from '../../game/store'
+import { useGame } from '../../game/store'
 import { slotList } from '../../sim/warehouse'
 import { Barcode } from '../Barcode'
 import { Handy } from './Handy'
 import { TimeView } from './TimeView'
-
-const TABS: { id: ScreenTab; label: string; icon: string; desc: string }[] = [
-  { id: 'home', label: 'ホーム', icon: '🏠', desc: '今日の入荷・出荷・作業の全体' },
-  { id: 'inbound', label: '入荷', icon: '📥', desc: '入荷予定（ASN）と検品の状況' },
-  { id: 'stock', label: '在庫照会', icon: '📦', desc: '棚番・商品・JAN で在庫を探す' },
-  { id: 'outbound', label: '出荷', icon: '📤', desc: '受注 → 引当 → ピッキング → 梱包 → 出荷' },
-  { id: 'work', label: '作業進捗', icon: '👷', desc: '作業員ごとの今の作業とハンディの画面' },
-  { id: 'log', label: '履歴', icon: '🧾', desc: 'スキャン 1 回・データ 1 通ごとの記録' },
-  { id: 'links', label: 'つながり', icon: '🔗', desc: 'WMS と外のシステムの間を流れるデータ' },
-  { id: 'trace', label: '追跡', icon: '🔍', desc: '1 つの荷物の道のり（入荷から出荷まで）' },
-  { id: 'time', label: '時間分析', icon: '⏱️', desc: 'どこで時間がかかっているか' },
-]
+import { ALL_ITEMS, MENU, ROLE, canOpen } from './roles'
+import { Clients, Items, Locations, PickList, Shipping, Users } from './Screens2'
+import { OfficeTasks } from './Office'
+import { openItems } from '../../sim/office'
 
 export const KIND: Record<TxKind, { label: string; color: string }> = {
   order: { label: '受注', color: 'bg-indigo-100 text-indigo-800' },
@@ -50,60 +42,155 @@ export function WmsScreen() {
   const g = useGame((s) => s.game)
   useGame((s) => s.slow)
   const open = useGame((s) => s.openScreen)
-  const close = useGame((s) => s.closeScreen)
+  const closeScreen = useGame((s) => s.closeScreen)
+  const viewer = useGame((s) => s.viewer)
+  const setViewer = useGame((s) => s.setViewer)
   const xray = useGame((s) => s.xray)
   const setXray = useGame((s) => s.setXray)
+  const client = useGame((s) => s.wmsClient)
+  const setClient = useGame((s) => s.setWmsClient)
+  const say = useGame((s) => s.say)
   if (!screen || !g) return null
   const on = g.company.wms === 'active'
-  const tab = TABS.find((t) => t.id === screen.tab) ?? TABS[0]
+  const item = ALL_ITEMS.find((t) => t.id === screen.tab) ?? ALL_ITEMS[0]
+  const group = MENU.find((m) => m.items.includes(item))
+  const allowed = canOpen(viewer, item.id)
+  const role = ROLE[viewer.kind]
+  // 事務所・リーダーとして見ている時に閉じたら、社長に戻る（ログアウト）
+  const close = () => (viewer.kind === 'owner' ? closeScreen() : setViewer({ kind: 'owner' }))
+  const clients = g.customers.filter((c) => c.startT !== null)
+  const handies = g.staff.filter((w) => w.firedT === null && w.scanner && w.state !== 'off').length
+  const nTasks = openItems(g).length
+  const fkeys: { k: string; label: string; run: () => void }[] = [
+    { k: 'F1', label: 'ヘルプ', run: () => say(`${item.code} ${item.label}：${item.desc}`) },
+    { k: 'F5', label: '再表示', run: () => say('最新の状態を表示しました') },
+    { k: 'F8', label: 'CSV出力', run: () => say(`${item.label} を CSV で出力しました（ゲームではファイルは作りません）`) },
+    { k: 'F9', label: '印刷', run: () => say(`${item.label} をプリンターに送りました（ゲームでは印刷しません）`) },
+    { k: 'F12', label: '閉じる', run: close },
+  ]
   return (
-    <div className="pointer-events-auto absolute inset-3 z-40 flex flex-col overflow-hidden rounded-xl bg-slate-100 shadow-2xl ring-1 ring-slate-400">
-      <header className="flex items-center gap-3 bg-[#1f3a5f] px-4 py-2 text-white">
-        <span className="text-lg">🗄️</span>
-        <b className="tracking-wide">LOGI-WMS</b>
-        <span className="text-xs text-sky-200">{g.company.name}・倉庫管理システム（架空）</span>
-        <span className="num ml-4 text-sm">
-          {fmtDate(g.time)} {fmtTime(g.time)}
+    <div className="pointer-events-auto absolute inset-3 z-40 flex flex-col overflow-hidden rounded-lg bg-[#eef1f5] shadow-2xl ring-1 ring-slate-500">
+      {/* システムのヘッダー：製品名・倉庫・荷主・業務日・ログイン中のユーザー */}
+      <header className="flex items-center gap-3 bg-gradient-to-b from-[#2a4a75] to-[#1f3a5f] px-3 py-1.5 text-white">
+        <b className="tracking-wider">LOGI-WMS</b>
+        <span className="rounded bg-white/15 px-1.5 text-[10px]">Cloud 3.2（架空）</span>
+        <span className="text-xs text-sky-100">
+          倉庫：<b>WH01</b> {g.company.name} 本社倉庫
         </span>
-        {!on && <span className="rounded bg-amber-400 px-2 py-0.5 text-xs font-bold text-amber-950">WMS 未導入：紙の帳簿を表示中</span>}
-        <label className="ml-auto flex cursor-pointer items-center gap-1.5 text-xs" title="WMS が知らない本当のこと（数え間違い・取り間違い）と、書き換わった表を見せます">
+        <label className="flex items-center gap-1 text-xs text-sky-100">
+          荷主：
+          <select value={client ?? ''} disabled={viewer.kind === 'client'} onChange={(e) => setClient(e.target.value || null)} className="rounded bg-white px-1 py-0.5 text-xs text-slate-800">
+            <option value="">（全荷主）</option>
+            {clients.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.id.toUpperCase()} {c.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <span className="num text-xs text-sky-100">
+          業務日 <b className="text-white">{fmtDate(g.time)}</b> {fmtTime(g.time)}
+        </span>
+        {!on && <span className="rounded bg-amber-400 px-2 py-0.5 text-[11px] font-bold text-amber-950">WMS 未導入：紙の帳簿を表示中</span>}
+        <label className="ml-auto flex cursor-pointer items-center gap-1 text-[11px]" title="WMS が知らない本当のこと（数え間違い・取り間違い）と、書き換わった表を見せます">
           <input type="checkbox" checked={xray} onChange={(e) => setXray(e.target.checked)} />
           🔬 裏側を見る
         </label>
-        <button onClick={close} className="rounded bg-white/10 px-3 py-1 text-sm hover:bg-white/20">
-          閉じる ✕
+        <span className="rounded bg-white/10 px-2 py-0.5 text-xs" title={`見えるもの：${role.sees}\n見えないもの：${role.cannot}`}>
+          {role.icon} {role.user}（{role.name}）
+        </span>
+        <button onClick={close} className="rounded bg-white/15 px-2 py-0.5 text-xs hover:bg-white/25">
+          ログアウト
         </button>
       </header>
       <div className="flex min-h-0 flex-1">
-        <nav className="w-44 shrink-0 overflow-auto border-r border-slate-300 bg-slate-200/70 py-2 text-sm">
-          {TABS.map((t) => (
-            <button key={t.id} onClick={() => open(t.id)} className={`flex w-full items-center gap-2 px-3 py-2 text-left ${t.id === tab.id ? 'bg-white font-bold text-[#1f3a5f] shadow-sm' : 'text-slate-700 hover:bg-white/60'}`}>
-              <span>{t.icon}</span>
-              {t.label}
-            </button>
+        {/* メニュー（業務ごと・画面 ID つき）。権限のない画面は鍵 */}
+        <nav className="w-52 shrink-0 overflow-auto border-r border-slate-300 bg-[#e3e8ef] py-1 text-[13px]">
+          {MENU.map((m) => (
+            <div key={m.name} className="mb-1">
+              <div className="px-3 pb-0.5 pt-2 text-[11px] font-bold text-slate-500">▾ {m.name}</div>
+              {m.items.map((t) => {
+                const ok = canOpen(viewer, t.id)
+                return (
+                  <button
+                    key={t.id}
+                    onClick={() => open(t.id)}
+                    title={ok ? t.desc : `${role.name}には権限がありません`}
+                    className={`flex w-full items-center gap-1.5 py-1 pl-5 pr-2 text-left ${t.id === item.id ? 'bg-[#1f3a5f] font-bold text-white' : ok ? 'text-slate-800 hover:bg-white/70' : 'text-slate-400'}`}
+                  >
+                    <span className="w-4 text-center">{ok ? t.icon : '🔒'}</span>
+                    <span className="flex-1 truncate">{t.label}</span>
+                    {t.id === 'tasks' && nTasks > 0 && <span className="rounded-full bg-rose-500 px-1.5 text-[10px] font-bold text-white">{nTasks}</span>}
+                  </button>
+                )
+              })}
+            </div>
           ))}
-          <p className="mt-4 px-3 text-[11px] leading-relaxed text-slate-500">
-            {on ? '倉庫の 3D・この画面・作業員のハンディは、同じ出来事を見ています。' : 'WMS を入れると、この画面の数字がハンディのスキャンで自動で更新されます。今は紙の在庫表（帳簿）を写しているだけです。'}
-          </p>
         </nav>
-        <main className="min-w-0 flex-1 overflow-auto p-4">
-          <div className="mb-3 flex items-baseline gap-3">
-            <h2 className="text-lg font-black text-[#1f3a5f]">
-              {tab.icon} {tab.label}
-            </h2>
-            <span className="text-xs text-slate-500">{tab.desc}</span>
+        <main className="flex min-w-0 flex-1 flex-col">
+          {/* 画面のタイトル行：画面 ID・業務の場所 */}
+          <div className="flex items-center gap-3 border-b border-slate-300 bg-white px-4 py-1.5">
+            <span className="rounded bg-slate-200 px-1.5 font-mono text-[11px] text-slate-600">{item.code}</span>
+            <h2 className="text-base font-black text-[#1f3a5f]">{item.label}</h2>
+            <span className="text-[11px] text-slate-400">
+              {group?.name} ＞ {item.label}
+            </span>
+            <span className="ml-auto text-[11px] text-slate-500">{item.desc}</span>
           </div>
-          {tab.id === 'home' && <Home g={g} />}
-          {tab.id === 'inbound' && <Inbound g={g} sel={screen.ref} />}
-          {tab.id === 'stock' && <Stock g={g} sel={screen.ref} xray={xray} />}
-          {tab.id === 'outbound' && <Outbound g={g} />}
-          {tab.id === 'work' && <Work g={g} sel={screen.ref} />}
-          {tab.id === 'log' && <Log g={g} xray={xray} sel={screen.ref} />}
-          {tab.id === 'links' && <Links g={g} sel={screen.ref} />}
-          {tab.id === 'trace' && <Trace g={g} sel={screen.ref} xray={xray} />}
-          {tab.id === 'time' && <TimeView g={g} />}
+          <div className="min-h-0 flex-1 overflow-auto p-3">
+            {!allowed ? (
+              <NoAccess roleName={role.name} label={item.label} />
+            ) : (
+              <>
+                {item.id === 'home' && <Home g={g} />}
+                {item.id === 'tasks' && <OfficeTasks g={g} />}
+                {item.id === 'inbound' && <Inbound g={g} sel={screen.ref} client={client} />}
+                {item.id === 'stock' && <Stock g={g} sel={screen.ref} xray={xray} client={client} />}
+                {item.id === 'locs' && <Locations g={g} xray={xray} client={client} />}
+                {item.id === 'outbound' && <Outbound g={g} client={client} />}
+                {item.id === 'picklist' && <PickList g={g} sel={screen.ref} />}
+                {item.id === 'shipping' && <Shipping g={g} sel={screen.ref} client={client} />}
+                {item.id === 'work' && <Work g={g} sel={screen.ref} />}
+                {item.id === 'log' && <Log g={g} xray={xray} sel={screen.ref} />}
+                {item.id === 'links' && <Links g={g} sel={screen.ref} />}
+                {item.id === 'trace' && <Trace g={g} sel={screen.ref} xray={xray} client={client} />}
+                {item.id === 'time' && <TimeView g={g} />}
+                {item.id === 'items' && <Items g={g} client={client} />}
+                {item.id === 'clients' && <Clients g={g} />}
+                {item.id === 'users' && <Users g={g} />}
+              </>
+            )}
+          </div>
+          {/* ファンクションキー（業務システムによくある下の帯） */}
+          <div className="flex gap-1 border-t border-slate-300 bg-[#dde3ea] px-2 py-1">
+            {fkeys.map((f) => (
+              <button key={f.k} onClick={f.run} className="flex min-w-[88px] items-center gap-1 rounded border border-slate-400 bg-gradient-to-b from-white to-slate-200 px-2 py-0.5 text-[11px] hover:from-sky-50">
+                <b className="text-[#1f3a5f]">{f.k}</b> {f.label}
+              </button>
+            ))}
+          </div>
         </main>
       </div>
+      {/* 状態バー */}
+      <footer className="flex gap-4 bg-[#1f3a5f] px-3 py-0.5 text-[10px] text-sky-100">
+        <span>● サーバー接続：正常</span>
+        <span>ハンディ接続 {handies} 台</span>
+        <span>最終データ受信 {fmtTime(g.txlog?.[g.txlog.length - 1]?.t ?? g.time)}</span>
+        <span className="ml-auto">{role.user}@WH01</span>
+      </footer>
+    </div>
+  )
+}
+
+function NoAccess({ roleName, label }: { roleName: string; label: string }) {
+  return (
+    <div className="mx-auto mt-16 max-w-md rounded-lg border border-rose-300 bg-white p-6 text-center">
+      <div className="text-3xl">🔒</div>
+      <b className="mt-2 block text-rose-700">権限エラー（E-403）</b>
+      <p className="mt-2 text-sm text-slate-600">
+        「{label}」は、{roleName}のアカウントには許可されていません。
+      </p>
+      <p className="mt-2 text-xs text-slate-500">本物の WMS でも、ユーザーごとに開ける画面を決めます（荷主の単価やお金を、全員に見せないため）。右上の「見ている人」を変えると、見える画面が変わります。</p>
     </div>
   )
 }
@@ -157,7 +244,7 @@ function Card({ title, value, sub, tone, onClick }: { title: string; value: Reac
   )
 }
 
-function Badge({ kind }: { kind: TxKind }) {
+export function Badge({ kind }: { kind: TxKind }) {
   return <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${KIND[kind].color}`}>{KIND[kind].label}</span>
 }
 
@@ -208,6 +295,11 @@ function Home({ g }: { g: GameState }) {
         <div className="rounded-lg bg-white p-3 ring-1 ring-slate-300">
           <b className="text-sm">アラート</b>
           <div className="mt-2 space-y-1 text-xs">
+            {openItems(g).length > 0 && (
+              <button onClick={() => open('tasks')} className="block font-bold text-rose-700 underline">
+                🗂️ 要対応 {openItems(g).length} 件（取込エラー・取消依頼・承認など）
+              </button>
+            )}
             {diffs > 0 && <div className="text-amber-700">⚠ 入荷予定と検品数が違う品目：{diffs}</div>}
             {lastErr.map((t) => (
               <div key={t.id} className="text-rose-700">
@@ -225,9 +317,9 @@ function Home({ g }: { g: GameState }) {
 
 // ───────────── 入荷 ─────────────
 
-function Inbound({ g, sel }: { g: GameState; sel?: string }) {
+function Inbound({ g, sel, client }: { g: GameState; sel?: string; client: string | null }) {
   const open = useGame((s) => s.openScreen)
-  const list = [...g.inbounds].reverse().slice(0, 60)
+  const list = [...g.inbounds].filter((i) => !client || i.customerId === client).reverse().slice(0, 60)
   const ib = g.inbounds.find((x) => x.id === sel) ?? list[0]
   const ST = { scheduled: '予定', arrived: '到着・荷下ろし中', unloaded: '検品・棚入れ中', done: '完了' }
   return (
@@ -286,7 +378,7 @@ function Inbound({ g, sel }: { g: GameState; sel?: string }) {
 
 // ───────────── 在庫照会 ─────────────
 
-function Stock({ g, sel, xray }: { g: GameState; sel?: string; xray: boolean }) {
+function Stock({ g, sel, xray, client }: { g: GameState; sel?: string; xray: boolean; client: string | null }) {
   const open = useGame((s) => s.openScreen)
   const [q, setQ] = useState('')
   const rows = useMemo(() => {
@@ -296,10 +388,11 @@ function Stock({ g, sel, xray }: { g: GameState; sel?: string; xray: boolean }) 
       if (!k) return true
       const id = x.bookSkuId ?? x.skuId
       const sku = id ? g.skus[id] : null
+      if (client && sku?.customerId !== client) return false
       return locCode(g, x).toLowerCase().includes(k) || (sku && (sku.name.toLowerCase().includes(k) || janOf(sku.id).includes(k)))
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [g, g.time, q, xray])
+  }, [g, g.time, q, xray, client])
   const cur: Slot | undefined = (sel && g.slots[sel]) || rows[0]
   return (
     <div className="grid grid-cols-[1.4fr_1fr] gap-4">
@@ -312,7 +405,10 @@ function Stock({ g, sel, xray }: { g: GameState; sel?: string; xray: boolean }) 
             const sku = id ? g.skus[id] : null
             const diff = x.book !== x.actual || (x.actual > 0 && x.bookSkuId !== x.skuId)
             return [
-              <b className="font-mono">{locCode(g, x)}</b>,
+              <b className="font-mono" title={x.hold ? '在庫差異の承認待ち：引当・棚入れを止めています' : undefined}>
+                {x.hold ? '🔒 ' : ''}
+                {locCode(g, x)}
+              </b>,
               sku ? custName(g, sku.customerId) : '',
               sku?.name ?? '',
               sku ? <span className="font-mono">{janOf(sku.id)}</span> : '',
@@ -338,8 +434,37 @@ export function SlotCard({ g, sl, xray }: { g: GameState; sl: Slot; xray: boolea
   const sku = id ? g.skus[id] : null
   const loc = locCode(g, sl)
   const recent = (g.txlog ?? []).filter((t) => t.ref === sl.id || t.table?.includes(loc)).slice(-6).reverse()
+  const command = useGame((s) => s.command)
+  const say = useGame((s) => s.say)
+  const viewer = useGame((s) => s.viewer)
+  const open = useGame((s) => s.openScreen)
+  const counting = g.tasks.some((t) => t.type === 'cycle' && t.rackId === sl.rackId)
   return (
     <div className="space-y-3">
+      {g.company.wms === 'active' && viewer.kind !== 'client' && (
+        <div className="flex items-center gap-2 rounded-lg bg-white p-2 text-xs ring-1 ring-slate-300">
+          {sl.hold ? (
+            <button onClick={() => open('tasks')} className="text-rose-700 underline">
+              🔒 在庫差異の承認待ち（引当・棚入れを止めています）→ 要対応へ
+            </button>
+          ) : counting ? (
+            <span className="text-slate-500">⏳ このラックは数える予定に入っています</span>
+          ) : (
+            <>
+              <button
+                onClick={() => {
+                  const r = command({ type: 'countSlot', slotId: sl.id })
+                  say(r.ok ? `${loc} のラックを数える指示を出しました（手の空いた人のハンディへ）` : (r.msg ?? 'できませんでした'))
+                }}
+                className="rounded bg-[#1f3a5f] px-2 py-1 font-bold text-white hover:bg-[#2a4a75]"
+              >
+                このラックを数える（棚卸指示）
+              </button>
+              <span className="text-slate-500">帳簿と違えば、在庫調整の承認が「要対応」に来ます</span>
+            </>
+          )}
+        </div>
+      )}
       <div className="rounded-lg bg-white p-3 ring-1 ring-slate-300">
         <div className="text-[11px] text-slate-500">棚番ラベル（Code128）：列 {loc.split('-')[0]}・連 {loc.split('-')[1]}・段 {loc.split('-')[2]}</div>
         <Barcode kind="code128" value={loc} height={40} module={1.6} />
@@ -394,10 +519,19 @@ export function SlotCard({ g, sl, xray }: { g: GameState; sl: Slot; xray: boolea
 
 // ───────────── 出荷 ─────────────
 
-function Outbound({ g }: { g: GameState }) {
+function Outbound({ g, client }: { g: GameState; client: string | null }) {
   const open = useGame((s) => s.openScreen)
+  const command = useGame((s) => s.command)
+  const say = useGame((s) => s.say)
+  const viewer = useGame((s) => s.viewer)
+  // 取消・分納は事務所の仕事（現場リーダーはしない）。WMS が動いている時だけ
+  const canEdit = g.company.wms === 'active' && (viewer.kind === 'owner' || viewer.kind === 'office')
+  const run = (cmd: Parameters<typeof command>[0], done: string) => {
+    const r = command(cmd)
+    say(r.ok ? done : (r.msg ?? 'できませんでした'))
+  }
   const [f, setF] = useState<Order['status'] | 'all'>('all')
-  const live = g.orders.filter((o) => o.status !== 'shipped')
+  const live = g.orders.filter((o) => o.status !== 'shipped' && (!client || o.customerId === client))
   const list = (f === 'all' ? live : live.filter((o) => o.status === f)).slice(0, 300)
   const flow: Order['status'][] = ['waiting', 'picking', 'packed', 'backorder']
   return (
@@ -410,7 +544,7 @@ function Outbound({ g }: { g: GameState }) {
           <span key={k} className="flex items-center gap-2">
             {i > 0 && i < 3 && <span className="text-slate-400">→</span>}
             <button onClick={() => setF(k)} className={`rounded px-2 py-1 ${f === k ? 'bg-[#1f3a5f] text-white' : `${STATUS[k].color}`}`}>
-              {STATUS[k].label} {g.orders.filter((o) => o.status === k).length}
+              {STATUS[k].label} {live.filter((o) => o.status === k).length}
             </button>
           </span>
         ))}
@@ -420,7 +554,7 @@ function Outbound({ g }: { g: GameState }) {
         </button>
       </div>
       <Table
-        head={['注文番号', '荷主', '受注', '締め', '行', '個数', '状態', '運送会社', '追跡番号']}
+        head={['注文番号', '荷主', '受注', '締め', '行', '個数', '状態', '運送会社', '追跡番号', ...(canEdit ? ['操作'] : [])]}
         rows={list.map((o) => [
           <b className="font-mono">{orderNo(o.id)}</b>,
           custName(g, o.customerId),
@@ -428,9 +562,27 @@ function Outbound({ g }: { g: GameState }) {
           fmtDate(o.dueDay * 86400),
           o.lines.length,
           o.lines.reduce((a, l) => a + l.qty, 0),
-          <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${STATUS[o.status].color}`}>{STATUS[o.status].label}</span>,
+          <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${o.stop ? 'bg-slate-300 text-slate-700' : o.hold ? 'bg-rose-100 text-rose-700' : STATUS[o.status].color}`}>
+            {o.stop ? '取消（作業中止）' : o.hold ? '送り状エラー' : STATUS[o.status].label}
+          </span>,
           carrierOf(o).short,
           o.tracking ? <span className="font-mono">{fmtTracking(o.tracking)}</span> : '−',
+          ...(canEdit
+            ? [
+                <span className="flex gap-1" onClick={(e) => e.stopPropagation()}>
+                  {!o.stop && (
+                    <button className="rounded bg-white px-1.5 text-[10px] ring-1 ring-slate-400 hover:bg-rose-50" title="出荷を取り消す（状態によって、取り消すだけ／梱包台で止める／箱を開けて棚に戻す）" onClick={() => run({ type: 'cancelOrder', orderId: o.id }, `${orderNo(o.id)} の取消を指示しました`)}>
+                      取消
+                    </button>
+                  )}
+                  {o.status === 'backorder' && o.lines.length > 1 && (
+                    <button className="rounded bg-white px-1.5 text-[10px] ring-1 ring-slate-400 hover:bg-sky-50" title="ある商品だけ先に出す（出荷が 2 回になる）" onClick={() => run({ type: 'splitOrder', orderId: o.id }, `${orderNo(o.id)} を分納にしました`)}>
+                      分納
+                    </button>
+                  )}
+                </span>,
+              ]
+            : []),
         ])}
         onRow={(i) => open('trace', list[i].id)}
       />
@@ -596,6 +748,8 @@ function Links({ g, sel }: { g: GameState; sel?: string }) {
   const cur = sel ?? keys.sort((a, b) => flows[b] - flows[a])[0]
   const curTx = cur ? (g.txlog ?? []).filter((t) => `${t.from}>${t.to}` === cur).slice(-20).reverse() : []
   return (
+    <div className="space-y-3">
+      {g.company.wms === 'active' && <OrderFeeds g={g} />}
     <div className="grid grid-cols-[760px_1fr] gap-4">
       <div className="rounded-lg bg-white p-2 ring-1 ring-slate-300">
         <svg viewBox="0 0 760 420" className="w-full">
@@ -644,16 +798,17 @@ function Links({ g, sel }: { g: GameState; sel?: string }) {
         </div>
       </div>
     </div>
+    </div>
   )
 }
 
 // ───────────── 追跡 ─────────────
 
-function Trace({ g, sel, xray }: { g: GameState; sel?: string; xray: boolean }) {
+function Trace({ g, sel, xray, client }: { g: GameState; sel?: string; xray: boolean; client: string | null }) {
   const open = useGame((s) => s.openScreen)
   const [q, setQ] = useState('')
-  const shipped = [...(g.shipped ?? [])].reverse()
-  const live = g.orders.filter((o) => o.status !== 'shipped')
+  const shipped = [...(g.shipped ?? [])].filter((r) => !client || r.customerId === client).reverse()
+  const live = g.orders.filter((o) => o.status !== 'shipped' && (!client || o.customerId === client))
   type Item = { id: string; rec?: ShippedRecord; o?: Order }
   const all: Item[] = [...live.map((o) => ({ id: o.id, o })), ...shipped.map((r) => ({ id: r.id, rec: r }))]
   const k = q.replace(/[-\s]/g, '').toUpperCase()
@@ -735,4 +890,78 @@ export function fmtGap(sec: number): string {
   if (sec < 3600) return `${Math.round(sec / 60)}分`
   if (sec < 86400) return `${(sec / 3600).toFixed(1)}時間`
   return `${(sec / 86400).toFixed(1)}日`
+}
+
+/** 受注連携の監視：荷主ごとの最後の受信。止まるとエラーにならず「来ない」だけなので、件数と時刻で気づく */
+function OrderFeeds({ g }: { g: GameState }) {
+  const command = useGame((s) => s.command)
+  const say = useGame((s) => s.say)
+  const open = useGame((s) => s.openScreen)
+  const today = Math.floor(g.time / 86400)
+  const down = g.office?.down ?? {}
+  const rows = g.customers
+    .filter((c) => c.status === 'active')
+    .map((c) => {
+      const mine = g.orders.filter((o) => o.customerId === c.id && !o.reship)
+      const last = mine.reduce((a, o) => Math.max(a, o.receivedT), 0)
+      const n = mine.filter((o) => Math.floor(o.receivedT / 86400) === today).length + (g.shipped ?? []).filter((x) => x.customerId === c.id && Math.floor((x.trail[0]?.t ?? 0) / 86400) === today).length
+      const it = down[c.id] ? g.office!.items.find((x) => x.id === down[c.id]) : undefined
+      return { c, last, n, it }
+    })
+  return (
+    <div className="rounded-lg bg-white p-3 ring-1 ring-slate-300">
+      <b className="text-sm">受注連携の状態（通販サイト → WMS）</b>
+      <span className="ml-2 text-[11px] text-slate-500">連携が止まると、エラーは出ずに「注文が来ない」だけ。最後の受信時刻が古い荷主に注意</span>
+      <table className="mt-2 w-full text-xs [&_td]:px-2 [&_td]:py-0.5 [&_th]:px-2">
+        <thead className="text-left text-slate-500">
+          <tr>
+            <th>荷主</th>
+            <th>方式</th>
+            <th>最後の受信</th>
+            <th className="text-right">今日の件数</th>
+            <th>状態</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(({ c, last, n, it }) => {
+            const seen = it && it.visibleT <= g.time
+            const stale = last > 0 && g.time - last > 2 * 3600 && (g.time % 86400) / 3600 > 10
+            return (
+              <tr key={c.id} className="border-t border-slate-100">
+                <td>{c.name}</td>
+                <td className="text-slate-500">{c.b2b ? 'EDI（前日まとめ）' : 'API（随時）'}</td>
+                <td className={`num ${stale && !c.b2b ? 'font-bold text-amber-700' : ''}`}>{last ? `${fmtDate(last)} ${fmtTime(last)}` : '−'}</td>
+                <td className="num text-right">{n}</td>
+                <td>
+                  {it && seen ? (
+                    it.status === 'open' ? (
+                      <span className="flex items-center gap-2">
+                        <b className="text-rose-600">● 停止を検知</b>
+                        <button
+                          className="rounded bg-[#1f3a5f] px-2 py-0.5 text-white"
+                          onClick={() => {
+                            const r = command({ type: 'manualImport', customerId: c.id })
+                            say(r.ok ? 'CSV を受け取って手で取り込みます（30 分）。システム会社にも再接続を頼みました' : (r.msg ?? 'できませんでした'))
+                          }}
+                        >
+                          CSV 手取込＋再接続依頼
+                        </button>
+                        <button className="text-sky-700 underline" onClick={() => open('tasks')}>
+                          要対応へ
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="text-amber-700">◐ 復旧作業中</span>
+                    )
+                  ) : (
+                    <span className="text-emerald-700">● 正常</span>
+                  )}
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
 }

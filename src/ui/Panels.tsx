@@ -4,7 +4,7 @@ import { maxExpansions, maxStaff } from '../sim/career'
 import { CARDS } from '../content/cards'
 import { config, HOUR } from '../sim/config'
 import { fmtDate, secOfDay } from '../sim/calendar'
-import { capacityHours, committedHours, quote } from '../sim/customers'
+import { capacityHours, committedHours, mondayLoad, quote, USABLE } from '../sim/customers'
 import { cash } from '../sim/ledger'
 import { kpiView, wmsCompare } from '../sim/reports'
 import { deserialize } from '../sim/save'
@@ -58,6 +58,7 @@ function SalesPanel() {
   const active = g.customers.filter((c) => c.status === 'active')
   const cap = capacityHours(g)
   const used = committedHours(g)
+  const mon = mondayLoad(g)
   const inHours = founder.state !== 'off' && secOfDay(g.time) < 17 * HOUR
   return (
     <div className="grid grid-cols-[1fr_340px] gap-6">
@@ -128,8 +129,14 @@ function SalesPanel() {
         <Stat
           label="処理能力（月・残業なし）"
           value={`${used} / ${cap} 時間`}
-          sub="契約中の仕事に必要な時間 / 今の人数で働ける時間"
+          sub="契約中の仕事に必要な時間 / 今の人数で作業に使える時間"
           tone={used > cap ? 'bad' : used > cap * 0.85 ? 'warn' : 'good'}
+        />
+        <Stat
+          label="月曜（集荷まで）"
+          value={`${mon.need} / ${mon.have} 時間`}
+          sub="土日の注文がまとめて来る、いちばん忙しい日。月の合計が足りていても、ここが足りないと遅れる"
+          tone={mon.need > mon.have ? 'bad' : mon.need > mon.have * 0.85 ? 'warn' : 'good'}
         />
       </div>
     </div>
@@ -152,7 +159,7 @@ function QuoteCard({ c, onAccept, onDecline }: { c: Customer; onAccept: () => vo
   const g = useGame((s) => s.game)!
   const q = quote(g, c)
   const afterHours = q.usedHours + q.hours
-  const hoursTone = afterHours > q.capacityHours ? 'text-rose-600' : afterHours > q.capacityHours * 0.85 ? 'text-amber-600' : 'text-emerald-700'
+  const hoursTone = afterHours > q.capacityHours ? 'text-rose-600' : afterHours > q.capacityHours * 0.85 || q.monday.need > q.monday.have ? 'text-amber-600' : 'text-emerald-700'
   const slotTone = q.slots > q.freeSlots ? 'text-rose-600' : 'text-emerald-700'
   return (
     <div className="rounded-2xl bg-white p-4 ring-1 ring-slate-200">
@@ -184,8 +191,16 @@ function QuoteCard({ c, onAccept, onDecline }: { c: Customer; onAccept: () => vo
           <div>
             必要な作業：<b className={hoursTone}>月 約{q.hours}時間</b>
             <div className="text-xs text-slate-500">
-              契約すると {afterHours} / {q.capacityHours} 時間（今の人数で働ける時間）
+              契約すると {afterHours} / {q.capacityHours} 時間（今の人数で作業に使える時間）
             </div>
+            <div className="text-[11px] text-slate-400">
+              {q.basis === 'actual' ? `先月の実際の作業時間で補正（標準の ×${q.factor}）` : '標準の時間で計算（出荷が月 100 件を超えると、実際の作業時間で補正します）'}。作業に使える時間＝勤務時間 × {Math.round(USABLE * 100)}%（移動・準備・待ちを除く）
+            </div>
+            <div className={`text-[11px] ${q.monday.need > q.monday.have ? 'font-bold text-rose-600' : 'text-slate-500'}`}>
+              月曜（土日の注文がまとめて来る日）：集荷までに {q.monday.need} 時間 / 使える {q.monday.have} 時間
+              {q.monday.need > q.monday.have && `→ 月曜は約 ${Math.ceil((q.monday.need - q.monday.have) / (5 * USABLE))} 人分足りません（パート・派遣・AI 予測で月曜を厚く）`}
+            </div>
+            {q.peak && <div className="text-[11px] font-bold text-amber-700">近いうちに「{q.peak.name}」：注文が約 {q.peak.mult} 倍。その月は {Math.round(afterHours * q.peak.mult)} 時間ほど要ります</div>}
           </div>
           <div>
             必要な区画：<b className={slotTone}>約{q.slots}区画</b>
@@ -361,7 +376,6 @@ function StaffPanel() {
               <th>種類</th>
               <th>今</th>
               <th>能力</th>
-              <th title="やる気（0〜100）。未解決の声・残業で下がり、低いと遅くなりミスが増え、18 以下で辞めてしまう">やる気</th>
               <th className="text-right">今月の勤務</th>
               <th className="text-right">残業</th>
               <th></th>
@@ -379,7 +393,6 @@ function StaffPanel() {
                   {g.time < w.activeFromT ? `${fmtDate(w.activeFromT)}から` : w.state === 'busy' ? w.doing : STATE[w.state]}
                 </td>
                 <td>{(w.skill * 100).toFixed(0)}%</td>
-                <td className={(w.morale ?? 72) < 40 ? 'font-bold text-rose-600' : (w.morale ?? 72) >= 75 ? 'text-emerald-700' : ''}>{w.kind === 'founder' ? '−' : (w.morale ?? 72)}</td>
                 <td className="text-right">{w.hoursThisMonth.toFixed(0)}時間</td>
                 <td className="text-right">{w.overtimeThisMonth.toFixed(1)}時間</td>
                 <td className="text-right">
@@ -462,7 +475,7 @@ function SystemPanel() {
   const cmp = wmsCompare(g)
   const setting = (key: BoolSetting, label: string) => (
     <label className="flex items-center gap-2 text-sm">
-      <input type="checkbox" checked={g.settings[key]} onChange={(e) => command({ type: 'setting', key, value: e.target.checked })} />
+      <input type="checkbox" checked={key === 'pauseOnOffice' ? g.settings[key] !== false : !!g.settings[key]} onChange={(e) => command({ type: 'setting', key, value: e.target.checked })} />
       {label}
     </label>
   )
@@ -620,6 +633,8 @@ function SystemPanel() {
         <div className="flex flex-col gap-2">
           {setting('autoSkip', '作業がない時間（夜・休日・手待ち）は自動で早送りする')}
           {setting('pauseOnCard', '学習カードが出たら時間を止める')}
+          {setting('pauseOnOffice', '事務所の仕事（WMS の要対応）が来たら時間を止める')}
+          {setting('officeAuto', '事務所の仕事を事務員に任せる（自分では選ばない）')}
           {setting('overtime', '仕事が残っていたら残業する')}
           {setting('autoReorderBoxes', '梱包資材が切れたら自動で買う')}
           <p className="mt-2 text-xs text-slate-500">キーボード：スペースで一時停止／再開、1〜4で速度。マウス：ドラッグで移動、右ドラッグで回転、ホイールで拡大縮小。</p>

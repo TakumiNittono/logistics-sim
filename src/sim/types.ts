@@ -30,7 +30,7 @@ export type EventKind =
   | 'pickupArrive' | 'pickup' | 'shiftEnd' | 'overtimeEnd' | 'dayClose' | 'payday' | 'monthEnd'
   | 'orderArrive' | 'inboundArrive' | 'inboundUnloaded' | 'truckLeave'
   | 'step' | 'salesReturn' | 'invoiceDue' | 'complaint' | 'hireArrive' | 'wmsReady'
-  | 'taxDue' | 'inquiry' | 'returnArrive'
+  | 'taxDue' | 'inquiry' | 'returnArrive' | 'office'
 
 export type GameEvent = { t: number; seq: number; kind: EventKind; data?: Record<string, number | string> }
 
@@ -78,6 +78,8 @@ export type Slot = {
   incoming: number
   /** ピッキング予定で、これから取り出す数 */
   outgoing: number
+  /** 在庫差異の承認待ち（引当・棚入れを止める＝ロケーションロック） */
+  hold?: boolean
 }
 
 export type Rack = { id: string; spotId: string; pos: Vec2; code: string; slotIds: string[] }
@@ -198,10 +200,22 @@ export type Order = {
   b2b?: boolean
   /** 欠品として数えた */
   bo?: boolean
+  /** 欠品の原因が倉庫にあった（商品は届いているのに棚に入っていない）。荷主の在庫切れなら false */
+  boWh?: boolean
   /** 道のり（docs/08 §8） */
   trail?: TrailStep[]
   /** 送り状の追跡番号（梱包の時に決まる） */
   tracking?: string
+  /** 出荷取消：ピッキング中に止めた（梱包台で棚に戻す） */
+  stop?: boolean
+  /** 送り状エラーで集荷に出せない（事務所の項目 id） */
+  hold?: string
+  /** 取込エラーを推測で直した結果、データの商品そのものが違っていた（検品では気づけない） */
+  wrongData?: boolean
+  /** 番地なしのまま出した（宛先不明で戻ってくる） */
+  badAddress?: boolean
+  /** お客さんが受け取らない（取消に間に合わなかった） */
+  refused?: boolean
 }
 
 export type Parcel = { id: string; orderId: string; cell: number }
@@ -364,9 +378,9 @@ export type Worker = {
   /** 派遣（期間限定）：この時刻を過ぎたら来なくなる。時給は高め */
   tempUntilT?: number
   pendingSales: boolean
-  /** やる気（0〜100）。docs/08 §10 */
+  /** 旧：やる気（0〜100）。古いセーブに残っているだけで、もう使わない */
   morale?: number
-  /** 人型ロボット（給料なし・やる気は動かない） */
+  /** 人型ロボット（給料なし） */
   robot?: boolean
 }
 
@@ -465,6 +479,8 @@ export type Kpi = {
   peakLate?: number
   /** 待っていた時間（梱包台の空き待ちなど）。秒 */
   waitSec?: number
+  /** 荷主の在庫切れ（補充待ち）で遅れた出荷。倉庫のせいではないので満足度は下げない */
+  lateSupplier?: number
 }
 
 export type WmsModuleId =
@@ -566,13 +582,17 @@ export type Career = {
 }
 
 /** オン・オフの設定だけ */
-export type BoolSetting = 'autoSkip' | 'pauseOnCard' | 'overtime' | 'autoReorderBoxes'
+export type BoolSetting = 'autoSkip' | 'pauseOnCard' | 'overtime' | 'autoReorderBoxes' | 'officeAuto' | 'pauseOnOffice'
 
 export type Settings = {
   autoSkip: boolean
   pauseOnCard: boolean
   overtime: boolean
   autoReorderBoxes: boolean
+  /** 事務所の仕事（例外処理）を事務員に任せる */
+  officeAuto?: boolean
+  /** 事務所の仕事が来たら時間を止める（なければ止める） */
+  pauseOnOffice?: boolean
   /** ピッキングの方式（まとめ取り・トータルは WMS の「順路・まとめ取り」が必要） */
   pickMethod?: PickMethod
   /** まとめ取り・トータルで、一度に何件の注文を取るか */
@@ -611,6 +631,12 @@ export type Command =
   | { type: 'buyTech'; id: import('./tech').TechId }
   | { type: 'stopTech'; id: import('./tech').TechId }
   | { type: 'pickMethod'; method: PickMethod; size?: number }
+  | { type: 'officeAct'; id: string; choice: string }
+  | { type: 'officeSeen' }
+  | { type: 'cancelOrder'; orderId: string }
+  | { type: 'splitOrder'; orderId: string }
+  | { type: 'countSlot'; slotId: string }
+  | { type: 'manualImport'; customerId: string }
 
 export type GameState = {
   version: number
@@ -663,6 +689,8 @@ export type GameState = {
   fiscal: { startT: number; year: number }
   stocktake: { active: boolean; diffs: Record<string, number>; startedT: number } | null
   wms: WmsState
+  /** 事務所の仕事（例外処理）。古いセーブにはない */
+  office?: import('./office').OfficeState
   funding: Funding
   career: Career
   /** 1日1回だけ出す警告など */

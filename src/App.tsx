@@ -3,16 +3,21 @@ import { focus, startClock } from './game/clock'
 import { advanceTo } from './sim/engine'
 import { useGame } from './game/store'
 import { GameCanvas } from './render/Scene'
-import { Advisor, BottomMenu, Bankrupt, CardModal, ClearScreen, Notifications, Objectives, ShortageModal, Toast, TopBar } from './ui/Hud'
+import { Advisor, BottomMenu, Bankrupt, CardModal, ClearScreen, Notifications, Objectives, OfficeModal, ShortageModal, Toast, TopBar } from './ui/Hud'
 import { Detail } from './ui/Detail'
 import { Drawer } from './ui/Panels'
 import { Setup, Title } from './ui/Title'
 import { WmsScreen } from './ui/wms/WmsScreen'
+import { LiveView } from './ui/Live'
+import { RoleView } from './ui/Roles'
+import { SceneTags } from './ui/SceneTags'
 
 export default function App() {
   const game = useGame((s) => s.game)
   const phase = useGame((s) => s.game?.phase)
   const cleared = useGame((s) => s.game?.progress.cleared)
+  // 止めると「中を見る」画面になる（社長として見ている時）
+  const watching = useGame((s) => s.speed === 0 && s.viewer.kind === 'owner' && s.game?.phase === 'running')
   const [clearSeen, setClearSeen] = useState(false)
   useEffect(() => {
     startClock()
@@ -52,18 +57,21 @@ export default function App() {
             <GameCanvas />
           </div>
           <div className="pointer-events-none absolute inset-0">
+            {watching && <SceneTags />}
             <TopBar />
-            <Objectives />
+            {watching ? <LiveView /> : <Objectives />}
             <Advisor />
             <Detail />
             <Notifications />
             <Drawer />
             <BottomMenu />
             <CardModal />
+            <OfficeModal />
             <ShortageModal />
             <Bankrupt />
             {cleared && !clearSeen && <ClearScreen onClose={() => setClearSeen(true)} />}
             <WmsScreen />
+            <RoleView />
           </div>
           <AwayNote />
         </>
